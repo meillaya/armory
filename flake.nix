@@ -1,10 +1,10 @@
-# Development shell for the eBPF runtime.
+# Development shell for armory.
 #
 # `nix develop` and `devenv shell` both read devenv.nix, so the tool
 # versions stay in one place.
 
 {
-  description = "eBPF runtime for process and file tracing";
+  description = "armory";
 
   inputs = {
     devenv.url = "github:cachix/devenv/v2.1.2";

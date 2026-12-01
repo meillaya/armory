@@ -3,11 +3,12 @@
 import { parseArgs } from "node:util";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import { artifactSize } from "./artifact.mjs";
 import { fire, show, snap } from "./rack.mjs";
 import { ChunkStore } from "./store.mjs";
+import { serve } from "./serve.mjs";
 import { syscallName, traceCommand } from "./traced.mjs";
 
 const HELP = `armory — a rack of ready-to-fire Linux machines
@@ -21,6 +22,7 @@ Usage:
   armory show FILE [--json] [--trace] [--store DIR]
   armory demo [-n COUNT]
   armory trace [--kernel FILE] [--cpus N] [--only-nr N] [--max N] [--json] -- COMMAND
+  armory serve [ARTIFACT|DIR] [--port N] [--host HOST] [--store DIR] [--kernel FILE]
   armory --help | --version
 
 snap freezes one real Linux kernel into a single .armory file. fire restores
@@ -34,7 +36,11 @@ that differ from an earlier artifact. --trace records the machine's syscalls
 into the same artifact (it needs the traced kernel).
 
 trace boots the traced kernel (default kernels/kwtrace.wasm, or $ARMORY_KERNEL)
-and prints the syscalls COMMAND made, with the paths they named.`;
+and prints the syscalls COMMAND made, with the paths they named.
+
+serve hands a browser page the artifacts of a directory (or one file), their
+snapshot chunks, and the kernels they were frozen on; the page fires machines
+in tabs, one Web Worker each, and keeps chunks in OPFS. Open the printed URL.`;
 
 const kb = (bytes) => `${(bytes / 1024).toFixed(1)} KiB`;
 const mib = (bytes) => `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
@@ -207,6 +213,49 @@ async function cmdTrace(values, positionals) {
   return result.exitCode ?? 0;
 }
 
+async function cmdServe(values, positionals) {
+	const [target] = positionals;
+	const server = await serve({
+		target: target ? resolve(target) : undefined,
+		port: Number(values.port),
+		host: values.host,
+		store: values.store ? new ChunkStore(values.store) : undefined,
+		kernel: values.kernel,
+		log: (line) => console.log(line),
+	});
+	try {
+		const response = await fetch(`${server.url}api/artifacts`);
+		const data = await response.json();
+		console.log(`  target    ${data.target}`);
+		console.log(`  store     ${data.store}`);
+		console.log(`  artifacts ${data.artifacts.length}`);
+		for (const artifact of data.artifacts) {
+			const header = artifact.header;
+			const memory = header.memory ?? (artifact.facts?.memoryBytes ? Math.round(artifact.facts.memoryBytes / 1024 / 1024) : null);
+			const bits = [
+				`${header.kernel?.release ?? "?"}`,
+				`${artifact.facts?.cpus ?? header.cpus ?? 1} cpu`,
+				memory ? `${memory} MiB` : "memory in snapshot",
+				`${artifact.chunks?.length ?? 0} chunks`,
+			];
+			if (header.trace) bits.push(`${header.trace.records} syscalls`);
+			console.log(`    ${artifact.id.padEnd(14)} ${bits.join(" · ")}`);
+		}
+	} catch (error) {
+		console.log(`  (could not list artifacts: ${error?.message ?? error})`);
+	}
+	console.log("  open the URL above; ctrl-c to stop.");
+	await new Promise((resolvePromise) => {
+		const stop = async () => {
+			await server.close();
+			resolvePromise();
+		};
+		process.once("SIGINT", stop);
+		process.once("SIGTERM", stop);
+	});
+	return 0;
+}
+
 async function cmdDemo(values) {
   const dir = await mkdtemp(join(tmpdir(), "armory-demo-"));
   const out = join(dir, "base.armory");
@@ -250,6 +299,8 @@ async function main() {
       base: { type: "string" },
       store: { type: "string" },
       "only-nr": { type: "string" },
+      port: { type: "string", short: "p", default: "8080" },
+      host: { type: "string", default: "127.0.0.1" },
       memory: { type: "string", default: "1024" },
       max: { type: "string", default: "200" },
       json: { type: "boolean", default: false },
@@ -278,6 +329,8 @@ async function main() {
       return await cmdShow(values, rest);
     case "trace":
       return await cmdTrace(values, rest);
+    case "serve":
+      return await cmdServe(values, rest);
     case "demo":
       return await cmdDemo(values);
     default:

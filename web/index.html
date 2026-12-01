@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>armory — a rack in a tab</title>
+		<link rel="stylesheet" href="/assets/style.css" />
+	</head>
+	<body>
+		<header class="top">
+			<div class="brand">
+				<span class="mark" aria-hidden="true">▚▚</span>
+				<div>
+					<h1>armory</h1>
+					<p>a rack of ready-to-fire Linux machines, in this tab</p>
+				</div>
+			</div>
+			<div class="chips" id="chips"></div>
+		</header>
+
+		<main>
+			<aside class="rail">
+				<div class="rail-head">
+					<h2>artifacts</h2>
+					<button id="refresh" class="ghost" title="rescan the server">refresh</button>
+				</div>
+				<div id="artifacts" class="artifacts"></div>
+				<p class="hint" id="hint">
+					Nothing here yet — run <code>armory snap</code> in the directory this server serves, then refresh.
+				</p>
+			</aside>
+
+			<section class="desk">
+				<div id="banner" class="banner" hidden></div>
+				<div id="empty" class="empty">
+					<div class="empty-mark">▚</div>
+					<h2>Pick an artifact</h2>
+					<p>
+						An artifact is one frozen Linux machine: a kernel build, a distro, and the guest memory it
+						stopped in. Firing restores independent copies of it — one Web Worker each — and runs a
+						command in every one.
+					</p>
+				</div>
+
+				<article id="detail" hidden>
+					<div class="detail-head">
+						<h2 id="detail-name"></h2>
+						<div class="chips" id="detail-chips"></div>
+					</div>
+					<dl class="facts" id="detail-facts"></dl>
+				</article>
+
+				<div class="controls" id="controls" hidden>
+					<label class="command">
+						<span>command</span>
+						<input id="command" spellcheck="false" autocomplete="off"
+							value="uname -r; echo machine=$ARMORY_MACHINE; date +%s%3N" />
+					</label>
+					<label class="count">
+						<span>machines</span>
+						<input id="count" type="range" min="1" max="8" value="4" />
+						<output id="count-out">4</output>
+					</label>
+					<button id="fire" class="primary">fire</button>
+					<button id="stop" class="ghost" disabled>stop</button>
+				</div>
+				<p class="budget" id="budget" hidden></p>
+				<div class="loadbar" id="loadbar" hidden><div></div><span></span></div>
+
+				<div class="rack" id="machines"></div>
+
+				<details id="trace" class="trace" hidden>
+					<summary>
+						<span>syscall trace</span>
+						<span class="trace-count" id="trace-count"></span>
+					</summary>
+					<div class="trace-head">
+						<div class="trace-bars" id="trace-bars"></div>
+						<input id="trace-filter" placeholder="filter: openat, /etc, cat…" spellcheck="false" />
+					</div>
+					<ol class="events" id="events"></ol>
+				</details>
+			</section>
+		</main>
+
+		<footer class="status" id="status">booting the page…</footer>
+		<script type="module" src="/assets/app.mjs"></script>
+	</body>
+</html>

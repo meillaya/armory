@@ -180,6 +180,63 @@ export async function readArtifact(path, { store = new ChunkStore() } = {}) {
 	return { header, snapshot, trace };
 }
 
+/**
+ * The chunks an artifact's snapshot is made of, resolved through its base
+ * chain: [{ sha256, size }] in snapshot order. Null when the snapshot bytes
+ * are inside the artifact itself (armory/1, or `storage: "inline"`).
+ */
+export async function snapshotChunks(path, { store = new ChunkStore() } = {}) {
+	const file = await readFile(path);
+	if (file.length < MAGIC.length || !file.subarray(0, MAGIC.length).equals(MAGIC)) return null;
+	const { header } = splitHeader(file, path, MAGIC);
+	if (header.snapshot.storage === "inline") return null;
+	return await chunkList(header, dirname(resolve(path)), store);
+}
+
+/**
+ * An artifact's recorded syscall trace, read without resolving the snapshot
+ * (so a large machine never has to be reassembled to look at its history).
+ * Null when the artifact has no trace.
+ */
+export async function readTrace(path) {
+	const file = await readFile(path);
+	const v2 = file.length >= MAGIC.length && file.subarray(0, MAGIC.length).equals(MAGIC);
+	const { header, offset } = splitHeader(file, path, v2 ? MAGIC : MAGIC1);
+	if (!header.trace) return null;
+	let at = offset;
+	if (header.format === "armory/1") at += header.packedBytes;
+	else if (header.snapshot.storage === "inline") at += header.snapshot.packedBytes;
+	return parseTrace(file.subarray(at, at + header.trace.packedBytes));
+}
+
+const SNAP_MAGIC = Buffer.from("KWSNAP1\n");
+
+/**
+ * Facts from the snapshot's own header (guest memory size, cpus, the kernel
+ * fingerprint), without restoring it: the first 256 KiB chunk holds it, so an
+ * older artifact that predates a header field still reports the truth.
+ */
+export async function snapshotFacts(path, { store = new ChunkStore() } = {}) {
+	const file = await readFile(path);
+	let head;
+	if (file.length >= MAGIC.length && file.subarray(0, MAGIC.length).equals(MAGIC)) {
+		const { header, offset } = splitHeader(file, path, MAGIC);
+		if (header.snapshot.storage === "inline") {
+			head = gunzipSync(file.subarray(offset, offset + header.snapshot.packedBytes)).subarray(0, 4096);
+		} else {
+			const list = await chunkList(header, dirname(resolve(path)), store);
+			head = gunzipSync(await store.packed(list[0].sha256)).subarray(0, 4096);
+		}
+	} else {
+		const { header, offset } = splitHeader(file, path, MAGIC1);
+		head = gunzipSync(file.subarray(offset, offset + header.packedBytes)).subarray(0, 4096);
+	}
+	if (head.length < 12 || !head.subarray(0, SNAP_MAGIC.length).equals(SNAP_MAGIC)) throw new Error("not an unkernel snapshot");
+	const length = head.readUInt32LE(SNAP_MAGIC.length);
+	const parsed = JSON.parse(head.subarray(SNAP_MAGIC.length + 4, SNAP_MAGIC.length + 4 + length).toString("utf8"));
+	return { memoryBytes: parsed.memoryBytes, cpus: parsed.cpus ?? 1, fingerprint: parsed.fingerprint, memory64: parsed.memory64 };
+}
+
 /** Size of an artifact file on disk. */
 export async function artifactSize(path) {
 	return (await stat(path)).size;

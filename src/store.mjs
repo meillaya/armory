@@ -83,4 +83,9 @@ export class ChunkStore {
 			return false;
 		}
 	}
+
+	/** The stored bytes of a chunk: gzipped, exactly as on disk. */
+	async packed(hash) {
+		return await readFile(this.#path(hash));
+	}
 }

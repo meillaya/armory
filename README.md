@@ -17,6 +17,8 @@ npm install
 node src/cli.mjs snap --out base.armory --setup 'mkdir -p /work && echo ready > /work/marker'
 node src/cli.mjs fire base.armory -n 4 -- 'cat /work/marker; echo machine=$ARMORY_MACHINE; uname -r'
 node src/cli.mjs show base.armory
+
+node src/cli.mjs serve .          # fire the same artifact from a browser tab
 ```
 
 `demo` runs all three in one go:
@@ -43,6 +45,7 @@ node src/cli.mjs trace --kernel kernels/kwtrace.wasm -- 'cat /etc/passwd'
 | `show FILE` | Print the artifact header. `--trace` adds the syscall timeline summary; `--json` dumps everything. |
 | `demo` | snap + fire + a summary, with timings. |
 | `trace` | Boot the traced kernel, run `CMD`, and print every syscall it made, with the paths it named. |
+| `serve [ARTIFACT\|DIR]` | Put the rack in a browser tab: a local page that restores machines in Web Workers and caches snapshot chunks in OPFS. `--port`, `--host`, `--store`, `--kernel`. |
 
 `--store DIR` (or `$ARMORY_STORE`) picks the chunk store; `--kernel FILE` picks
 the kernel (`kernels/kwtrace.wasm`, or `$ARMORY_KERNEL`, for the tapped one).
@@ -78,6 +81,32 @@ patch, `kernel/README.md` how to build it, `kernel/pin.json` pins the unkernel
 commit and the kernel's sha256, and `.github/workflows/kernel.yml` builds it on a
 `kernel-*` tag.
 
+## In a browser
+
+```sh
+node src/cli.mjs serve .          # or: serve path/to/artifacts
+# armory serve: http://127.0.0.1:8080/
+```
+
+The page lists the artifacts that directory holds and fires machines in the tab:
+every machine is a Web Worker with its own kernel, so the restores and the guest
+CPU time overlap instead of sharing the page's thread. Snapshot chunks are kept
+in OPFS, keyed by sha256 and kept raw, so a reload restores without inflating
+anything again — an artifact loads once per browser, and a second artifact reuses
+every chunk it did not change.
+
+The server hands the page chunk bytes, the kernel each artifact was frozen on
+(so the snapshot's fingerprint check passes), and the distro image when one is
+needed, with Range requests as the SDK reads them. A distro image beside the
+artifacts (`alpine.erofs`, ...) is served from there, so a rack keeps working
+offline. The page also shows a traced artifact's recorded syscalls: the timeline,
+the syscall mix, and every call with the path it named.
+
+Deep links make a rack reproducible — `?artifact=traced&count=4&fire=1&command=…`
+opens the artifact, sets the machine count and fires. The page needs JSPI
+(Chrome/Edge 137+); it says so and stays idle where the engine cannot boot.
+Cross-origin isolation is on, so SharedArrayBuffers and SMP machines work.
+
 ## Status
 
 v0. Known limits:
@@ -88,7 +117,10 @@ v0. Known limits:
   90.6 s on one thread, 22.0 s on eight).
 - `fire` needs the artifact's distro image on disk again; there is no
   in-artifact distro yet.
-- no browser page yet; the SDK is the same, so it is the next step.
+- in a browser, a fired machine is a worker, and a worker does not expose the
+  kernel's memory: the page can fire traced artifacts and show the trace they
+  carry, but it cannot record a new trace from a restored machine yet. That is
+  the next step (along with checkpoint/rewind on top of it).
 - a traced artifact records from after boot: the boot's own syscalls are not in
   it.
 

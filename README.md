@@ -44,7 +44,7 @@ node src/cli.mjs trace --kernel kernels/kwtrace.wasm -- 'cat /etc/passwd'
 | `fire FILE -n N -- CMD` | Restore N independent machines from `FILE` and run `CMD` in each, spread over `--workers N` worker threads (default: one per machine). Each machine sees its index as `$ARMORY_MACHINE`. `--json` for machine output. |
 | `show FILE` | Print the artifact header. `--trace` adds the syscall timeline summary; `--json` dumps everything. |
 | `demo` | snap + fire + a summary, with timings. |
-| `trace` | Boot the traced kernel, run `CMD`, and print every syscall it made, with the paths it named. |
+| `trace` | Boot the traced kernel, run `CMD`, and print every syscall it made, with the paths it named. `--fail RULE` makes a matching syscall answer an error instead of running. |
 | `serve [ARTIFACT\|DIR]` | Put the rack in a browser tab: a local page that restores machines in Web Workers and caches snapshot chunks in OPFS. `--port`, `--host`, `--store`, `--kernel`. |
 | `record DIR -- CMD` | Run `CMD` on the traced kernel and write a journal: its syscall trace, plus a checkpoint snapshot every `--every` records, one before the command and one after it. `--max-checkpoints` (default 64) bounds how many are kept. |
 | `rewind DIR --at N -- CMD` | Restore the last checkpoint at or before record `N` and run `CMD` in that machine. `--list` prints the checkpoints, `--trace` the replay's syscalls, `--fail RULE` makes a syscall answer an error. |

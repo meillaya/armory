@@ -1,7 +1,0 @@
-# Stable rustfmt options only. The toolchain is pinned in
-# rust-toolchain.toml.
-
-edition = "2021"
-max_width = 100
-reorder_modules = false
-use_small_heuristics = "Default"

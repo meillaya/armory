@@ -1,0 +1,21 @@
+{
+  "name": "armory",
+  "version": "0.1.0",
+  "description": "A rack of ready-to-fire Linux machines: snapshot one kernel, restore many in milliseconds",
+  "private": true,
+  "type": "module",
+  "license": "(MIT OR Apache-2.0)",
+  "engines": {
+    "node": ">=22.6"
+  },
+  "bin": {
+    "armory": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test",
+    "demo": "node src/cli.mjs demo"
+  },
+  "dependencies": {
+    "unkernel": "0.3.0-261130-3ef745b"
+  }
+}

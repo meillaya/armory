@@ -22,7 +22,7 @@
 /* The layout below; the host refuses another. */
 #define KW_TRACE_VERSION	1
 /* Records per CPU ring (a power of two). */
-#define KW_TRACE_RING		2048
+#define KW_TRACE_RING		8192
 /* Bytes of a path argument a record carries, the NUL included. */
 #define KW_TRACE_PATH		128
 

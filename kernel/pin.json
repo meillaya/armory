@@ -2,14 +2,21 @@
   "unkernel": {
     "repo": "https://github.com/pithings/unkernel",
     "commit": "ad23026",
-    "patches": ["kernel/kwtrace.h", "kernel/kwtrace.c", "kernel/apply.py"]
+    "patches": [
+      "kernel/kwtrace.h",
+      "kernel/kwtrace.c",
+      "kernel/apply.py"
+    ]
   },
   "kernel": {
     "file": "kernels/kwtrace.wasm",
-    "sha256": "818092257bc771a914ddc57f92b2b8fd06dc762ee0f02fe4e57ef99d04edd8af",
-    "size": 13459205,
+    "sha256": "82934bd4d8f702e45cf0f367f8b31bc4432707dcee748461972ee692273672a1",
+    "size": 14888996,
     "release": "7.3.4+",
-    "cpus": [1, 2],
+    "cpus": [
+      1,
+      2
+    ],
     "built": "2026-12-01"
   }
 }

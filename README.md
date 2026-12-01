@@ -38,8 +38,8 @@ node src/cli.mjs trace --kernel kernels/kwtrace.wasm -- 'cat /etc/passwd'
 
 | Command | What it does |
 |---|---|
-| `snap` | Boot one machine, run `--setup`, freeze it into an artifact. `--trace` records its syscalls too; `--inline` keeps one self-contained file; `--base` writes a delta against an earlier artifact. |
-| `fire FILE -n N -- CMD` | Restore N independent machines from `FILE` and run `CMD` in each. Each machine sees its index as `$ARMORY_MACHINE`. `--json` for machine output. |
+| `snap` | Boot one machine, run `--setup`, freeze it into an artifact. `--trace` records its syscalls too; `--inline` keeps one self-contained file; `--base` writes a delta against an earlier artifact; `--memory MiB` sets the guest's memory (the size every restore will use). |
+| `fire FILE -n N -- CMD` | Restore N independent machines from `FILE` and run `CMD` in each, spread over `--workers N` worker threads (default: one per machine). Each machine sees its index as `$ARMORY_MACHINE`. `--json` for machine output. |
 | `show FILE` | Print the artifact header. `--trace` adds the syscall timeline summary; `--json` dumps everything. |
 | `demo` | snap + fire + a summary, with timings. |
 | `trace` | Boot the traced kernel, run `CMD`, and print every syscall it made, with the paths it named. |
@@ -82,8 +82,10 @@ commit and the kernel's sha256, and `.github/workflows/kernel.yml` builds it on 
 
 v0. Known limits:
 
-- machines run in one process; CPU-heavy work across many machines will want
-  worker threads (unkernel has a worker entry point).
+- `fire` spreads machines over worker threads; for a command that is instant,
+  one inline thread is a little faster than the workers (452 ms vs 328 ms for
+  eight restores), and for real work the workers win (8 CPU-bound machines:
+  90.6 s on one thread, 22.0 s on eight).
 - `fire` needs the artifact's distro image on disk again; there is no
   in-artifact distro yet.
 - no browser page yet; the SDK is the same, so it is the next step.

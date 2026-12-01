@@ -115,3 +115,25 @@ test(
 		assert.equal(header.kernel.sha256, built.header.kernel.sha256);
 	},
 );
+
+test("fire spreads machines across worker threads", { timeout: 600_000 }, async () => {
+	const home = await dir();
+	const store = new ChunkStore(join(home, "store"));
+	const file = join(home, "base.armory");
+	await snap({ out: file, store, memory: 512 });
+
+	const result = await fire(file, {
+		store,
+		count: 4,
+		workers: 2,
+		command: "echo worker=$ARMORY_MACHINE; echo self=$$",
+	});
+	assert.equal(result.workers, 2);
+	assert.equal(result.workerMode, true);
+	assert.equal(result.runs.length, 4);
+	for (const run of result.runs) {
+		assert.equal(run.error, undefined, run.error);
+		assert.equal(run.exitCode, 0, `machine ${run.index}: ${run.stderr || run.stdout}`);
+		assert.match(run.stdout, new RegExp(`worker=${run.index}`));
+	}
+});

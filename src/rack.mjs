@@ -6,6 +6,7 @@
 // armory turns that into a working tool: build once (snap), run a command on N
 // independent machines (fire).
 import { readFile, stat } from "node:fs/promises";
+import { availableParallelism } from "node:os";
 import { resolve } from "node:path";
 
 import { createKernel, decodeSnapshot, encodeSnapshot, fetchDistro } from "unkernel";
@@ -33,6 +34,7 @@ export async function snap({
 	distro = "none",
 	setup,
 	cpus = 1,
+	memory = 1024,
 	note,
 	kernel,
 	trace = false,
@@ -46,6 +48,7 @@ export async function snap({
 	const kernelPath = kernel ? resolve(kernel) : null;
 	const vm = await createKernel({
 		cpus,
+		memoryMiB: memory,
 		...(kernelPath ? { kernel: kernelPath } : {}),
 		...(distroImage ? { distro: distroImage } : {}),
 	});
@@ -98,6 +101,7 @@ export async function snap({
 				kernel: kernelInfo,
 				distro,
 				cpus,
+				memory,
 				setup: setup ?? null,
 				note: note ?? null,
 				traceDropped: reader ? reader.dropped : null,
@@ -132,39 +136,53 @@ async function kernelFor(header, override) {
  * Restore `count` independent machines from one artifact and run `command` in
  * each. Every machine gets `ARMORY_MACHINE` (its index) in the environment.
  */
-export async function fire(file, { count = 1, command, timeoutMs = 300_000, kernel, store } = {}) {
+export async function fire(file, { count = 1, command, timeoutMs = 300_000, kernel, store, workers = 0 } = {}) {
 	if (!command) throw new Error("fire needs a command");
 	const chunkStore = store ?? new ChunkStore();
 	const { header, snapshot } = await readArtifact(file, { store: chunkStore });
 	const distroImage = await distroPath(header.distro);
 	const kernelPath = await kernelFor(header, kernel);
 
+	// Machines run in worker threads, so the restores and the guest CPU time
+	// overlap instead of sharing this thread. One machine stays inline: a worker
+	// costs more than it saves for a single restore.
+	const parallel = Math.max(1, Math.min(count, workers || Math.min(count, availableParallelism())));
+	const useWorkers = parallel > 1;
+
 	const wallStart = now();
-	const runs = await Promise.all(
-		Array.from({ length: count }, async (_, index) => {
-			const start = now();
+	const queue = Array.from({ length: count }, (_, index) => index);
+	const runs = new Array(count);
+	const runOne = async (index) => {
+		const start = now();
+		try {
+			const vm = await createKernel({
+				restore: decodeSnapshot(snapshot),
+				worker: useWorkers,
+				...(kernelPath ? { kernel: kernelPath } : {}),
+				...(distroImage ? { distro: distroImage } : {}),
+			});
+			const restoreMs = ms(start);
 			try {
-				const vm = await createKernel({
-					restore: decodeSnapshot(snapshot),
-					...(kernelPath ? { kernel: kernelPath } : {}),
-					...(distroImage ? { distro: distroImage } : {}),
+				const result = await vm.exec("sh", ["-c", command], {
+					env: { ARMORY_MACHINE: String(index) },
+					timeout: timeoutMs,
 				});
-				const restoreMs = ms(start);
-				try {
-					const result = await vm.exec("sh", ["-c", command], {
-						env: { ARMORY_MACHINE: String(index) },
-						timeout: timeoutMs,
-					});
-					return { index, restoreMs, runMs: ms(start), ...result };
-				} finally {
-					await vm.stop();
-				}
-			} catch (error) {
-				return { index, restoreMs: null, runMs: ms(start), error: String(error?.message ?? error) };
+				return { index, restoreMs, runMs: ms(start), ...result };
+			} finally {
+				await vm.stop();
+			}
+		} catch (error) {
+			return { index, restoreMs: null, runMs: ms(start), error: String(error?.message ?? error) };
+		}
+	};
+	await Promise.all(
+		Array.from({ length: parallel }, async () => {
+			for (let index = queue.shift(); index !== undefined; index = queue.shift()) {
+				runs[index] = await runOne(index);
 			}
 		}),
 	);
-	return { header, runs, wallMs: ms(wallStart) };
+	return { header, runs, wallMs: ms(wallStart), workers: parallel, workerMode: useWorkers };
 }
 
 /** Read an artifact's header, and with `trace` also its syscall records. */

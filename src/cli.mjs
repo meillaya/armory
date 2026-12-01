@@ -14,9 +14,10 @@ const HELP = `armory — a rack of ready-to-fire Linux machines
 
 Usage:
   armory snap [--out FILE] [--distro none|alpine|debian] [--setup CMD]
-              [--cpus N] [--note TEXT] [--trace] [--kernel FILE]
+              [--cpus N] [--memory MiB] [--note TEXT] [--trace] [--kernel FILE]
               [--inline | --base FILE] [--store DIR]
-  armory fire FILE [-n COUNT] [--kernel FILE] [--store DIR] [--json] -- COMMAND
+  armory fire FILE [-n COUNT] [--workers N] [--kernel FILE] [--store DIR]
+                   [--json] -- COMMAND
   armory show FILE [--json] [--trace] [--store DIR]
   armory demo [-n COUNT]
   armory trace [--kernel FILE] [--cpus N] [--only-nr N] [--max N] [--json] -- COMMAND
@@ -56,6 +57,7 @@ async function cmdSnap(values) {
     distro: values.distro,
     setup: values.setup,
     cpus: Number(values.cpus),
+    memory: Number(values.memory),
     note: values.note,
     kernel: values.kernel,
     trace: values.trace,
@@ -68,6 +70,7 @@ async function cmdSnap(values) {
   console.log(`snap ${result.out}`);
   console.log(`  kernel    ${header.kernel.release} (${header.kernel.source}${header.kernel.path ? ": " + header.kernel.path : ""})`);
   console.log(`  boot      ${result.bootMs} ms`);
+  console.log(`  memory    ${header.memory} MiB (${header.cpus} cpu)`);
   console.log(`  snapshot  ${result.snapshotMs} ms, ${mib(header.snapshot.bytes)} raw`);
   if (header.snapshot.storage === "inline") {
     console.log(`  artifact  ${mib(size)} (inline)`);
@@ -91,6 +94,7 @@ async function cmdFire(values, positionals) {
   const result = await fire(file, {
     count: Number(values.count),
     command,
+    workers: Number(values.workers),
     kernel: values.kernel,
     store: values.store ? new ChunkStore(values.store) : undefined,
   });
@@ -99,6 +103,7 @@ async function cmdFire(values, positionals) {
   } else {
     console.log(
       `fire ${file}: ${result.runs.length} machines in ${result.wallMs} ms ` +
+        `on ${result.workers} ${result.workerMode ? "workers" : "thread"} ` +
         `(kernel ${result.header.kernel.release}, ${mib(result.header.snapshot.bytes)} snapshot)`,
     );
     for (const run of result.runs) printRun(run);
@@ -239,6 +244,7 @@ async function main() {
       note: { type: "string" },
       count: { type: "string", short: "n", default: "4" },
       kernel: { type: "string" },
+      workers: { type: "string", default: "0" },
       trace: { type: "boolean", default: false },
       inline: { type: "boolean", default: false },
       base: { type: "string" },

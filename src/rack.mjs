@@ -5,88 +5,172 @@
 // snapshot gives a machine that continues exactly where the frozen one stopped.
 // armory turns that into a working tool: build once (snap), run a command on N
 // independent machines (fire).
+import { readFile, stat } from "node:fs/promises";
+import { resolve } from "node:path";
+
 import { createKernel, decodeSnapshot, encodeSnapshot, fetchDistro } from "unkernel";
 
-import { readArtifact, writeArtifact } from "./artifact.mjs";
+import { readArtifact, readHeader, writeArtifact } from "./artifact.mjs";
+import { ChunkStore, sha256 } from "./store.mjs";
+import { attachTrace } from "./trace.mjs";
 
 const now = () => performance.now();
 const ms = (start) => Math.round(now() - start);
 
 async function distroPath(name) {
-  if (!name || name === "none") return undefined;
-  return await fetchDistro(name);
+	if (!name || name === "none") return undefined;
+	return await fetchDistro(name);
 }
 
 /**
  * Boot one machine, optionally run a setup command, and freeze it into an
- * artifact. The machine is discarded; the artifact is the only output.
+ * artifact. With `trace`, the kernel's syscall rings are part of the artifact
+ * too: they are drained while the machine is held for the snapshot, so the
+ * records and the state they describe are one cut.
  */
-export async function snap({ out, distro = "none", setup, cpus = 1, note }) {
-  const bootStart = now();
-  const distroImage = await distroPath(distro);
-  const vm = await createKernel({ cpus, ...(distroImage ? { distro: distroImage } : {}) });
-  const bootMs = ms(bootStart);
+export async function snap({
+	out,
+	distro = "none",
+	setup,
+	cpus = 1,
+	note,
+	kernel,
+	trace = false,
+	inline = false,
+	base = null,
+	store,
+}) {
+	const chunkStore = store ?? new ChunkStore();
+	const bootStart = now();
+	const distroImage = await distroPath(distro);
+	const kernelPath = kernel ? resolve(kernel) : null;
+	const vm = await createKernel({
+		cpus,
+		...(kernelPath ? { kernel: kernelPath } : {}),
+		...(distroImage ? { distro: distroImage } : {}),
+	});
+	const bootMs = ms(bootStart);
 
-  const kernel = (await vm.exec("uname", ["-r"])).stdout.trim();
-  if (setup) {
-    const result = await vm.exec("sh", ["-c", setup]);
-    if (result.exitCode !== 0) {
-      throw new Error(`setup failed with exit ${result.exitCode}: ${(result.stderr || result.stdout).trim()}`);
-    }
-  }
+	const release = (await vm.exec("uname", ["-r"])).stdout.trim();
+	const kernelInfo = {
+		release,
+		source: kernelPath ? "file" : "bundled",
+		path: kernelPath,
+		sha256: kernelPath ? sha256(await readFile(kernelPath)) : null,
+	};
 
-  const snapStart = now();
-  const snapshot = await vm.snapshot({ stop: true });
-  const snapshotMs = ms(snapStart);
+	const events = [];
+	const reader = trace ? attachTrace(vm) : null;
+	const drain = () => {
+		if (reader) events.push(...reader.drain());
+	};
+	const timer = reader ? setInterval(drain, 5) : null;
 
-  const header = await writeArtifact(out, encodeSnapshot(snapshot), {
-    kernel,
-    distro,
-    cpus,
-    setup: setup ?? null,
-    note: note ?? null,
-  });
-  return { out, bootMs, snapshotMs, header };
+	try {
+		if (setup) {
+			const result = await vm.exec("sh", ["-c", setup]);
+			if (result.exitCode !== 0) {
+				throw new Error(`setup failed with exit ${result.exitCode}: ${(result.stderr || result.stdout).trim()}`);
+			}
+		}
+
+		const snapStart = now();
+		let encoded;
+		if (reader) {
+			await vm.snapshot({
+				commit: (snapshot) => {
+					drain();
+					encoded = encodeSnapshot(snapshot);
+				},
+			});
+		} else {
+			encoded = encodeSnapshot(await vm.snapshot({ stop: true }));
+		}
+		const snapshotMs = ms(snapStart);
+
+		const header = await writeArtifact(out, {
+			snapshot: encoded,
+			trace: reader ? events : null,
+			store: chunkStore,
+			inline,
+			base,
+			meta: {
+				kernel: kernelInfo,
+				distro,
+				cpus,
+				setup: setup ?? null,
+				note: note ?? null,
+				traceDropped: reader ? reader.dropped : null,
+			},
+		});
+		return {
+			out,
+			bootMs,
+			snapshotMs,
+			header,
+			traceRecords: reader ? events.length : 0,
+			store: { newBytes: chunkStore.newBytes, reused: chunkStore.reused, written: chunkStore.written },
+		};
+	} finally {
+		if (timer) clearInterval(timer);
+	}
+}
+
+/** The kernel an artifact's snapshot was taken with (a restore needs that build). */
+async function kernelFor(header, override) {
+	const path = override ?? header.kernel?.path;
+	if (!path) return undefined; // the SDK's bundled kernel
+	try {
+		await stat(path);
+	} catch {
+		throw new Error(`the kernel this artifact was frozen on is gone: ${path} (pass --kernel)`);
+	}
+	return path;
 }
 
 /**
  * Restore `count` independent machines from one artifact and run `command` in
  * each. Every machine gets `ARMORY_MACHINE` (its index) in the environment.
  */
-export async function fire(file, { count = 1, command, timeoutMs = 300_000 }) {
-  if (!command) throw new Error("fire needs a command");
-  const { header, snapshot } = await readArtifact(file);
-  const distroImage = await distroPath(header.distro);
+export async function fire(file, { count = 1, command, timeoutMs = 300_000, kernel, store } = {}) {
+	if (!command) throw new Error("fire needs a command");
+	const chunkStore = store ?? new ChunkStore();
+	const { header, snapshot } = await readArtifact(file, { store: chunkStore });
+	const distroImage = await distroPath(header.distro);
+	const kernelPath = await kernelFor(header, kernel);
 
-  const wallStart = now();
-  const runs = await Promise.all(
-    Array.from({ length: count }, async (_, index) => {
-      const start = now();
-      try {
-        const vm = await createKernel({
-          restore: decodeSnapshot(snapshot),
-          ...(distroImage ? { distro: distroImage } : {}),
-        });
-        const restoreMs = ms(start);
-        try {
-          const result = await vm.exec("sh", ["-c", command], {
-            env: { ARMORY_MACHINE: String(index) },
-            timeout: timeoutMs,
-          });
-          return { index, restoreMs, runMs: ms(start), ...result };
-        } finally {
-          await vm.stop();
-        }
-      } catch (error) {
-        return { index, restoreMs: null, runMs: ms(start), error: String(error?.message ?? error) };
-      }
-    }),
-  );
-  return { header, runs, wallMs: ms(wallStart) };
+	const wallStart = now();
+	const runs = await Promise.all(
+		Array.from({ length: count }, async (_, index) => {
+			const start = now();
+			try {
+				const vm = await createKernel({
+					restore: decodeSnapshot(snapshot),
+					...(kernelPath ? { kernel: kernelPath } : {}),
+					...(distroImage ? { distro: distroImage } : {}),
+				});
+				const restoreMs = ms(start);
+				try {
+					const result = await vm.exec("sh", ["-c", command], {
+						env: { ARMORY_MACHINE: String(index) },
+						timeout: timeoutMs,
+					});
+					return { index, restoreMs, runMs: ms(start), ...result };
+				} finally {
+					await vm.stop();
+				}
+			} catch (error) {
+				return { index, restoreMs: null, runMs: ms(start), error: String(error?.message ?? error) };
+			}
+		}),
+	);
+	return { header, runs, wallMs: ms(wallStart) };
 }
 
-/** Read an artifact's header without restoring anything. */
-export async function show(file) {
-  const { header } = await readArtifact(file);
-  return header;
+/** Read an artifact's header, and with `trace` also its syscall records. */
+export async function show(file, { trace = false, store } = {}) {
+	const header = await readHeader(file);
+	if (!trace) return { header, trace: null };
+	const read = await readArtifact(file, { store: store ?? new ChunkStore() });
+	return { header, trace: read.trace };
 }

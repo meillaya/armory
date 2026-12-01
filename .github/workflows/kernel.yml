@@ -1,0 +1,92 @@
+name: kernel
+
+on:
+  push:
+    tags: ["kernel-*"]
+  workflow_dispatch:
+
+concurrency:
+  group: kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build kwtrace.wasm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      UNKERNEL_REPO: https://github.com/pithings/unkernel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: read the pin
+        id: pin
+        run: |
+          echo "commit=$(jq -r .unkernel.commit kernel/pin.json)" >> "$GITHUB_OUTPUT"
+          echo "pin.json says $(jq -r .unkernel.repo kernel/pin.json)@$(jq -r .unkernel.commit kernel/pin.json)"
+
+      - name: host tools (clang 22, lld, cmake, ninja, ...)
+        run: |
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/apt.llvm.org.asc >/dev/null
+          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" |
+            sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-22 lld-22 llvm-22 cmake ninja-build flex bison bc m4 \
+            e2fsprogs patch meson pkg-config python3
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+
+      - name: cache the patched wasm-ld
+        uses: actions/cache@v4
+        with:
+          path: |
+            unkernel/vendor/src/llvm22
+            unkernel/vendor/build/lld22
+          key: lld22-${{ runner.os }}-${{ hashFiles('kernel/pin.json') }}
+
+      - name: clone unkernel at the pin
+        run: |
+          git clone "$UNKERNEL_REPO" unkernel
+          git -C unkernel checkout "${{ steps.pin.outputs.commit }}"
+
+      - name: stock build (patched wasm-ld, kwemu, kernel, bundle)
+        working-directory: unkernel
+        run: ./setup.sh
+
+      - name: apply armory's kernel changes
+        run: python3 kernel/apply.py unkernel/vendor/src/linux-wasm-kernel
+
+      - name: rebuild with the tap (UP, SMP, 32-bit, bundle)
+        working-directory: unkernel
+        run: |
+          kernel/build.sh kernel
+          kernel/build.sh smp
+          kernel/build.sh lower
+          KW_SMP=1 kernel/build.sh base
+
+      - name: stage the kernel
+        run: |
+          cp unkernel/vendor/build/bundle/unkernel.wasm kwtrace.wasm
+          sha256sum kwtrace.wasm | tee kwtrace.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kwtrace-wasm
+          path: |
+            kwtrace.wasm
+            kwtrace.sha256
+
+      - name: publish to the tag's release
+        if: startsWith(github.ref, 'refs/tags/kernel-')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            kwtrace.wasm
+            kwtrace.sha256

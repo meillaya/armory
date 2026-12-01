@@ -11,6 +11,7 @@ to WebAssembly) plus one patch, in the same spirit as its own `kwprof` profiler:
 | `arch/wasm/kernel/traps.c` | two calls in `do_syscall()`: one before the tracer hooks, one after the call |
 | `arch/wasm/kernel/Makefile` | `obj-y += kwtrace.o` |
 | `arch/wasm/Makefile` | `--export=kw_trace`, next to `--export=kw_prof` |
+| `include/linux/irq-entry-common.h` | the SMP build: the schedule hook's prototype only belongs with the `schedule()` fallback |
 
 The host never calls into the guest for a record. Each CPU writes its own ring
 in the guest's linear memory (`head` published with release, records appended
@@ -44,9 +45,9 @@ git -C vendor/src/linux-wasm-kernel commit -qam "wasm: add kwtrace, a syscall ta
 
 kernel/build.sh kernel           # UP kernel + its 32-bit lowering
 kernel/build.sh smp              # SMP kernel + its 32-bit lowering
-kernel/build.sh lower            # the 32-bit memory build the host runs
+kernel/build.sh lower            # the 32-bit memory builds the host runs
 kernel/build.sh datadisk         # the bundle's data disk template
-kernel/build.sh base             # base initramfs + the bundle
+KW_SMP=1 kernel/build.sh base    # base initramfs + the bundle (with the SMP patch)
 
 cp vendor/build/bundle/unkernel.wasm ../armory/kernels/kwtrace.wasm
 ```
@@ -58,8 +59,14 @@ cd ../armory
 node src/cli.mjs trace -- 'cat /etc/hostname; ls /etc'
 ```
 
-`apply.py` is idempotent by refusal: it asserts the tree is an unkernel kernel
-tree and that the include is not already there.
+`apply.py` is idempotent: it copies the two files and patches `traps.c`, the two
+Makefiles and `irq-entry-common.h`, skipping whatever is already there. It also
+carries the SMP fix (`CONFIG_SMP` fails at the pinned commit without it).
+
+CI does the same in `.github/workflows/kernel.yml` on a `kernel-*` tag, with the
+same clang 22, zig 0.16 and patched `wasm-ld`, and attaches `kwtrace.wasm` and
+its sha256 to the release. `kernel/pin.json` pins the unkernel commit and the
+kernel this repository was developed against.
 
 ## ABI
 

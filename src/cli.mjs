@@ -5,24 +5,32 @@ import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { artifactSize } from "./artifact.mjs";
 import { fire, show, snap } from "./rack.mjs";
+import { ChunkStore } from "./store.mjs";
 import { syscallName, traceCommand } from "./traced.mjs";
 
 const HELP = `armory — a rack of ready-to-fire Linux machines
 
 Usage:
   armory snap [--out FILE] [--distro none|alpine|debian] [--setup CMD]
-              [--cpus N] [--note TEXT]
-  armory fire FILE [-n COUNT] [--json] -- COMMAND
-  armory show FILE [--json]
+              [--cpus N] [--note TEXT] [--trace] [--kernel FILE]
+              [--inline | --base FILE] [--store DIR]
+  armory fire FILE [-n COUNT] [--kernel FILE] [--store DIR] [--json] -- COMMAND
+  armory show FILE [--json] [--trace] [--store DIR]
   armory demo [-n COUNT]
-  armory trace [--kernel FILE] [--only-nr N] [--max N] [--json] -- COMMAND
+  armory trace [--kernel FILE] [--cpus N] [--only-nr N] [--max N] [--json] -- COMMAND
   armory --help | --version
 
 snap freezes one real Linux kernel into a single .armory file. fire restores
 COUNT independent machines from it and runs COMMAND in each; every machine sees
 its index as $ARMORY_MACHINE. The default distro is "none" (the base busybox
 system, no download); "alpine" and "debian" fetch a distro image once.
+
+A snapshot lives in the chunk store (default $ARMORY_STORE or ~/.cache/armory)
+unless --inline asks for one self-contained file; --base keeps only the chunks
+that differ from an earlier artifact. --trace records the machine's syscalls
+into the same artifact (it needs the traced kernel).
 
 trace boots the traced kernel (default kernels/kwtrace.wasm, or $ARMORY_KERNEL)
 and prints the syscalls COMMAND made, with the paths they named.`;
@@ -49,26 +57,49 @@ async function cmdSnap(values) {
     setup: values.setup,
     cpus: Number(values.cpus),
     note: values.note,
+    kernel: values.kernel,
+    trace: values.trace,
+    inline: values.inline,
+    base: values.base,
+    store: values.store ? new ChunkStore(values.store) : undefined,
   });
-  const size = (await stat(result.out)).size;
+  const header = result.header;
+  const size = await artifactSize(result.out);
   console.log(`snap ${result.out}`);
-  console.log(`  kernel    ${result.header.kernel} (${result.header.distro})`);
+  console.log(`  kernel    ${header.kernel.release} (${header.kernel.source}${header.kernel.path ? ": " + header.kernel.path : ""})`);
   console.log(`  boot      ${result.bootMs} ms`);
-  console.log(`  snapshot  ${result.snapshotMs} ms, ${mib(result.header.snapshotBytes)} raw, ${mib(size)} on disk`);
-  if (result.header.setup) console.log(`  setup     ${result.header.setup}`);
+  console.log(`  snapshot  ${result.snapshotMs} ms, ${mib(header.snapshot.bytes)} raw`);
+  if (header.snapshot.storage === "inline") {
+    console.log(`  artifact  ${mib(size)} (inline)`);
+  } else {
+    const own = header.snapshot.chunks.filter(Boolean).length;
+    const inherited = header.snapshot.inherited ?? 0;
+    console.log(`  chunks    ${own} new, ${result.store.reused} reused, ${mib(result.store.newBytes)} written to the store`);
+    if (header.snapshot.base) console.log(`  base      ${header.snapshot.base.path} (${inherited} inherited)`);
+    console.log(`  artifact  ${mib(size)}`);
+  }
+  if (result.traceRecords) {
+    console.log(`  trace     ${result.traceRecords} syscalls${header.traceDropped ? `, ${header.traceDropped} dropped` : ""}`);
+  }
+  if (header.setup) console.log(`  setup     ${header.setup}`);
 }
 
 async function cmdFire(values, positionals) {
   const [file, ...rest] = positionals;
   if (!file) throw new Error("fire needs an artifact: armory fire FILE -- COMMAND");
   const command = rest.join(" ");
-  const result = await fire(file, { count: Number(values.count), command });
+  const result = await fire(file, {
+    count: Number(values.count),
+    command,
+    kernel: values.kernel,
+    store: values.store ? new ChunkStore(values.store) : undefined,
+  });
   if (values.json) {
     console.log(JSON.stringify({ file, ...result }, null, 2));
   } else {
     console.log(
       `fire ${file}: ${result.runs.length} machines in ${result.wallMs} ms ` +
-        `(kernel ${result.header.kernel}, ${mib(result.header.snapshotBytes)} snapshot)`,
+        `(kernel ${result.header.kernel.release}, ${mib(result.header.snapshot.bytes)} snapshot)`,
     );
     for (const run of result.runs) printRun(run);
   }
@@ -76,23 +107,47 @@ async function cmdFire(values, positionals) {
   return failed.length === 0 ? 0 : 1;
 }
 
+function printTraceSummary(events) {
+  const counts = new Map();
+  let enters = 0;
+  for (const event of events) {
+    if (event.kind !== "enter") continue;
+    enters++;
+    const name = syscallName(event.nr);
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  console.log(`  timeline  ${enters} syscalls`);
+  for (const [name, count] of [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10)) {
+    console.log(`    ${name.padEnd(18)} ${count}`);
+  }
+}
+
 async function cmdShow(values, positionals) {
   const [file] = positionals;
   if (!file) throw new Error("show needs an artifact: armory show FILE");
-  const header = await show(file);
+  const { header, trace } = await show(file, {
+    trace: values.trace,
+    store: values.store ? new ChunkStore(values.store) : undefined,
+  });
   if (values.json) {
-    console.log(JSON.stringify(header, null, 2));
+    console.log(JSON.stringify({ file, header, trace }, null, 2));
     return 0;
   }
-  const size = (await stat(file)).size;
+  const size = await artifactSize(file);
   console.log(`${file}`);
   console.log(`  format    ${header.format}`);
   console.log(`  created   ${header.created}`);
-  console.log(`  kernel    ${header.kernel} (${header.distro}, ${header.cpus} cpu)`);
-  console.log(`  snapshot  ${mib(header.snapshotBytes)}, packed to ${mib(size)}`);
-  console.log(`  sha256    ${header.sha256}`);
+  console.log(`  kernel    ${header.kernel.release} (${header.kernel.source}${header.kernel.path ? ": " + header.kernel.path : ""}, ${header.cpus} cpu)`);
+  console.log(`  snapshot  ${mib(header.snapshot.bytes)} ${header.snapshot.storage}, artifact ${mib(size)}`);
+  if (header.snapshot.base) {
+    console.log(`  base      ${header.snapshot.base.path} (${header.snapshot.inherited} of ${header.snapshot.chunks.length} chunks inherited)`);
+  }
+  if (header.trace) {
+    console.log(`  trace     ${header.trace.records} records, ${mib(header.trace.packedBytes)} packed${header.traceDropped ? `, ${header.traceDropped} dropped` : ""}`);
+  }
   if (header.setup) console.log(`  setup     ${header.setup}`);
   if (header.note) console.log(`  note      ${header.note}`);
+  if (trace) printTraceSummary(trace);
   return 0;
 }
 
@@ -104,6 +159,7 @@ async function cmdTrace(values, positionals) {
   const max = Number(values.max);
   const { result, events, elapsedMs, dropped } = await traceCommand(kernel, command, {
     memoryMiB: Number(values.memory),
+    cpus: Number(values.cpus),
     onlyNr,
   });
 
@@ -150,7 +206,18 @@ async function cmdDemo(values) {
   const dir = await mkdtemp(join(tmpdir(), "armory-demo-"));
   const out = join(dir, "base.armory");
   try {
-    await cmdSnap({ out, distro: "none", setup: 'mkdir -p /work && echo ready > /work/marker', cpus: "1", note: "armory demo" });
+    await cmdSnap({
+      out,
+      distro: "none",
+      setup: "mkdir -p /work && echo ready > /work/marker",
+      cpus: "1",
+      note: "armory demo",
+      trace: false,
+      inline: false,
+      base: null,
+      store: null,
+      kernel: null,
+    });
     const code = await cmdFire({ count: values.count, json: false }, [
       out,
       "uname -r; cat /work/marker; echo machine=$ARMORY_MACHINE; echo 6*7=$((6*7))",
@@ -172,6 +239,10 @@ async function main() {
       note: { type: "string" },
       count: { type: "string", short: "n", default: "4" },
       kernel: { type: "string" },
+      trace: { type: "boolean", default: false },
+      inline: { type: "boolean", default: false },
+      base: { type: "string" },
+      store: { type: "string" },
       "only-nr": { type: "string" },
       memory: { type: "string", default: "1024" },
       max: { type: "string", default: "200" },

@@ -1,23 +1,54 @@
 #!/usr/bin/env python3
-"""Apply the armory kwtrace tap to an unkernel kernel tree."""
+"""Apply armory's kernel changes to an unkernel kernel tree.
+
+  kernel/kwtrace.h      -> arch/wasm/include/asm/kwtrace.h
+  kernel/kwtrace.c      -> arch/wasm/kernel/kwtrace.c
+  arch/wasm/kernel/traps.c    : the two do_syscall() calls
+  arch/wasm/kernel/Makefile   : obj-y += kwtrace.o
+  arch/wasm/Makefile          : --export=kw_trace
+  include/linux/irq-entry-common.h : keep the schedule hook's fallback prototype
+                                     with the fallback (the SMP build needs it)
+
+Idempotent: each step is skipped when it is already there, so a CI rerun or a
+tree that was patched by hand is fine.
+
+  python3 kernel/apply.py <unkernel>/vendor/src/linux-wasm-kernel
+"""
 import pathlib
 import shutil
 import sys
 
 tree = pathlib.Path(sys.argv[1]).resolve()
 here = pathlib.Path(__file__).parent
+traps = tree / "arch/wasm/kernel/traps.c"
+if not traps.is_file():
+    sys.exit(f"not an unkernel kernel tree: {tree}")
 
-assert (tree / "arch/wasm/kernel/traps.c").is_file(), f"not an unkernel kernel tree: {tree}"
+def edit(path, old, new, marker, what):
+    text = path.read_text()
+    if marker in text:
+        print(f"  {what}: already applied")
+        return
+    if old not in text:
+        sys.exit(f"  {what}: the tree does not have the code to patch ({path})")
+    path.write_text(text.replace(old, new, 1))
+    print(f"  {what}: applied")
 
+print(f"applying armory's kernel changes to {tree}")
 shutil.copy(here / "kwtrace.h", tree / "arch/wasm/include/asm/kwtrace.h")
 shutil.copy(here / "kwtrace.c", tree / "arch/wasm/kernel/kwtrace.c")
+print("  kwtrace.{h,c}: copied")
 
-traps = tree / "arch/wasm/kernel/traps.c"
-s = traps.read_text()
-assert "#include <asm/kwtrace.h>" not in s
-s = s.replace("#include <asm/kwprof.h>\n", "#include <asm/kwprof.h>\n#include <asm/kwtrace.h>\n", 1)
+edit(
+    traps,
+    "#include <asm/kwprof.h>\n",
+    "#include <asm/kwprof.h>\n#include <asm/kwtrace.h>\n",
+    "#include <asm/kwtrace.h>",
+    "traps.c include",
+)
 
-s = s.replace(
+edit(
+    traps,
     """	regs->syscallno = nr;
 	regs->cause = PT_CAUSE_SYSCALL;
 """,
@@ -28,10 +59,13 @@ s = s.replace(
 	if (kw_trace_active())
 		kw_trace_syscall_enter(regs, nr);
 """,
-    1,
+    "kw_trace_syscall_enter",
+    "traps.c enter hook",
 )
 
-old = """	/* False: skip the call and keep x0 (a tracer or seccomp may have set it). */
+edit(
+    traps,
+    """	/* False: skip the call and keep x0 (a tracer or seccomp may have set it). */
 	if (syscall_enter_from_user_mode_randomize_stack(regs, &nr) &&
 	    nr != NO_SYSCALL) {
 		if (nr >= 0 && nr < NR_syscalls) {
@@ -42,8 +76,8 @@ old = """	/* False: skip the call and keep x0 (a tracer or seccomp may have set 
 		}
 	}
 
-	syscall_exit_to_user_mode(regs);"""
-new = """	bool ran = false;
+	syscall_exit_to_user_mode(regs);""",
+    """	bool ran = false;
 
 	/* False: skip the call and keep x0 (a tracer or seccomp may have set it). */
 	if (syscall_enter_from_user_mode_randomize_stack(regs, &nr) &&
@@ -60,21 +94,47 @@ new = """	bool ran = false;
 	if (kw_trace_active())
 		kw_trace_syscall_exit(regs, nr, ran);
 
-	syscall_exit_to_user_mode(regs);"""
-assert old in s
-s = s.replace(old, new, 1)
-traps.write_text(s)
+	syscall_exit_to_user_mode(regs);""",
+    "kw_trace_syscall_exit",
+    "traps.c exit hook",
+)
 
-mk = tree / "arch/wasm/kernel/Makefile"
-s = mk.read_text()
-assert "obj-y += prof.o" in s
-s = s.replace("obj-y += prof.o\n", "obj-y += prof.o\nobj-y += kwtrace.o\n", 1)
-mk.write_text(s)
+edit(
+    tree / "arch/wasm/kernel/Makefile",
+    "obj-y += prof.o\n",
+    "obj-y += prof.o\nobj-y += kwtrace.o\n",
+    "obj-y += kwtrace.o",
+    "kernel Makefile",
+)
 
-top = tree / "arch/wasm/Makefile"
-s = top.read_text()
-assert "--export=kw_prof" in s
-s = s.replace("--export=_end --export=kw_prof", "--export=_end --export=kw_prof --export=kw_trace", 1)
-top.write_text(s)
+edit(
+    tree / "arch/wasm/Makefile",
+    "LDFLAGS_vmlinux += --export=_end --export=kw_prof\n",
+    "LDFLAGS_vmlinux += --export=_end --export=kw_prof --export=kw_trace\n",
+    "--export=kw_trace",
+    "link exports",
+)
 
-print("applied to", tree)
+# CONFIG_SMP: the generic header's prototype of arch_exit_to_user_mode_schedule
+# expands through the arch's macro after the arch header declared the function
+# non-static. The prototype is only for the schedule() fallback.
+edit(
+    tree / "include/linux/irq-entry-common.h",
+    """static __always_inline void arch_exit_to_user_mode_schedule(void);
+
+#ifndef arch_exit_to_user_mode_schedule
+static __always_inline void arch_exit_to_user_mode_schedule(void)
+{""",
+    """/*
+ * The prototype is for the fallback below: an architecture that defines the
+ * macro provides its own declaration, and a static prototype of its function
+ * here (it is not a schedule() wrapper) would be a second, conflicting one.
+ */
+#ifndef arch_exit_to_user_mode_schedule
+static __always_inline void arch_exit_to_user_mode_schedule(void);
+static __always_inline void arch_exit_to_user_mode_schedule(void)
+{""",
+    "The prototype is for the fallback below",
+    "SMP schedule hook",
+)
+print("done")

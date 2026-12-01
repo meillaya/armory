@@ -68,6 +68,20 @@ same clang 22, zig 0.16 and patched `wasm-ld`, and attaches `kwtrace.wasm` and
 its sha256 to the release. `kernel/pin.json` pins the unkernel commit and the
 kernel this repository was developed against.
 
+## The gate
+
+The same tap can make a syscall answer an error instead of running: `struct
+kw_trap` (exported as `kw_trap`, written by `src/trap.mjs`) holds up to 16
+rules. A rule names a syscall (`nr`, `-1` for any), an optional path the call
+must name, a positive `errno`, and a `count` (`0`: every matching call); the
+kernel bumps `matched` and sets the return value to `-errno`, and the call does
+not run. It is checked in `do_syscall()` after the tracer and seccomp hooks, so
+a call they skipped is not gated twice, and the trace record for a gated call
+has `KW_TRACE_REC_RAN` clear.
+
+The host writes the rules with `on` clear and turns it on last, so a running
+guest never sees a half-written rule.
+
 ## ABI
 
 `struct kw_trace` starts with:

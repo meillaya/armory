@@ -23,6 +23,7 @@ import { createKernel, decodeSnapshot, encodeSnapshot, fetchDistro } from "unker
 import { readArtifact, writeArtifact } from "./artifact.mjs";
 import { ChunkStore, sha256 } from "./store.mjs";
 import { attachTrace } from "./trace.mjs";
+import { attachTrap } from "./trap.mjs";
 
 export const JOURNAL_FORMAT = "armory/journal/1";
 export const JOURNAL_FILE = "journal.json";
@@ -283,7 +284,7 @@ function kernelFor(journal, override) {
  * report). The trace of the replayed command is returned when the kernel is the
  * traced one.
  */
-export async function rewind(dir, { at, command, kernel, store, timeoutMs = 300_000, trace = false } = {}) {
+export async function rewind(dir, { at, command, kernel, store, timeoutMs = 300_000, trace = false, fails = [] } = {}) {
 	const { journal } = await readJournal(dir);
 	const entry = checkpointAt(journal, at);
 	if (!entry) throw new Error(`${dir}: the journal has no checkpoints`);
@@ -295,6 +296,8 @@ export async function rewind(dir, { at, command, kernel, store, timeoutMs = 300_
 		...(kernel ? { kernel: resolve(kernel) } : journal.kernel?.path ? { kernel: journal.kernel.path } : {}),
 		...(image ? { distro: image } : {}),
 	});
+
+	const trap = fails.length ? attachTrap(vm, fails) : null;
 
 	let reader = null;
 	if (trace || command) {
@@ -313,10 +316,10 @@ export async function rewind(dir, { at, command, kernel, store, timeoutMs = 300_
 	};
 	const timer = reader ? setInterval(drain, 5) : null;
 	try {
-		if (!command) return { checkpoint: entry, journal, result: null, events: [], dropped: reader?.dropped ?? 0 };
+		if (!command) return { checkpoint: entry, journal, result: null, events: [], dropped: reader?.dropped ?? 0, trap: trap?.read() ?? null };
 		const result = await vm.exec("sh", ["-c", command], { timeout: timeoutMs });
 		drain();
-		return { checkpoint: entry, journal, result, events, dropped: reader?.dropped ?? 0 };
+		return { checkpoint: entry, journal, result, events, dropped: reader?.dropped ?? 0, trap: trap?.read() ?? null };
 	} finally {
 		if (timer) clearInterval(timer);
 		if (reader) reader.close();

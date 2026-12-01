@@ -10,6 +10,7 @@ import { readJournal, record, rewind } from "./journal.mjs";
 import { fire, show, snap } from "./rack.mjs";
 import { ChunkStore } from "./store.mjs";
 import { serve } from "./serve.mjs";
+import { errnoName } from "./trap.mjs";
 import { syscallName, traceCommand } from "./traced.mjs";
 
 const HELP = `armory — a rack of ready-to-fire Linux machines
@@ -22,11 +23,13 @@ Usage:
                    [--json] -- COMMAND
   armory show FILE [--json] [--trace] [--store DIR]
   armory demo [-n COUNT]
-  armory trace [--kernel FILE] [--cpus N] [--only-nr N] [--max N] [--json] -- COMMAND
+  armory trace [--kernel FILE] [--cpus N] [--only-nr N] [--max N] [--fail RULE]
+               [--json] -- COMMAND
   armory serve [ARTIFACT|DIR] [--port N] [--host HOST] [--store DIR] [--kernel FILE]
   armory record DIR [--every N] [--max-checkpoints N] [--memory MiB] [--cpus N]
                     [--setup CMD] [--kernel FILE] [--distro NAME] [--store DIR] -- COMMAND
-  armory rewind DIR [--list] [--at N] [--trace] [--json] [--kernel FILE] -- [COMMAND]
+  armory rewind DIR [--list] [--at N] [--trace] [--fail RULE] [--json]
+                    [--kernel FILE] -- [COMMAND]
   armory --help | --version
 
 snap freezes one real Linux kernel into a single .armory file. fire restores
@@ -49,7 +52,12 @@ in tabs, one Web Worker each, and keeps chunks in OPFS. Open the printed URL.
 record runs COMMAND on the traced kernel and writes a journal: the syscall
 trace, plus a checkpoint snapshot every N records (and one before and after
 the command). rewind restores the last checkpoint at or before --at and runs a
-command in that machine — the files, processes and clock of that moment.`;
+command in that machine — the files, processes and clock of that moment.
+
+--fail RULE makes a syscall answer an error instead of running: RULE is
+SYSCALL[:PATH][=ERRNO], for example openat:/etc/passwd=EACCES, openat=ENOENT
+or *=EIO (ERRNO defaults to EACCES). It needs the traced kernel; on rewind it
+is how a replayed run diverges from the recorded one.`;
 
 const kb = (bytes) => `${(bytes / 1024).toFixed(1)} KiB`;
 const mib = (bytes) => `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
@@ -177,10 +185,11 @@ async function cmdTrace(values, positionals) {
   const kernel = values.kernel ?? process.env.ARMORY_KERNEL ?? "kernels/kwtrace.wasm";
   const onlyNr = values["only-nr"] === undefined ? -1 : Number(values["only-nr"]);
   const max = Number(values.max);
-  const { result, events, elapsedMs, dropped } = await traceCommand(kernel, command, {
+  const { result, events, elapsedMs, dropped, trap } = await traceCommand(kernel, command, {
     memoryMiB: Number(values.memory),
     cpus: Number(values.cpus),
     onlyNr,
+    fails: values.fail ?? [],
   });
 
   // Pair each enter with its exit so a row can show the return value.
@@ -200,12 +209,13 @@ async function cmdTrace(values, positionals) {
   const t0 = events.length ? events[0].ts : 0;
 
   if (values.json) {
-    console.log(JSON.stringify({ command, exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, elapsedMs, dropped, syscalls: rows }, null, 2));
+    console.log(JSON.stringify({ command, exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, elapsedMs, dropped, trap, syscalls: rows }, null, 2));
     return result.exitCode ?? 0;
   }
   console.log(
     `trace: exit ${result.exitCode} in ${elapsedMs} ms, ${rows.length} syscalls, ${dropped} dropped (kernel ${values.kernel ?? "default"})`,
   );
+  printTrapped(trap);
   if (result.stdout.trim()) process.stdout.write(result.stdout.endsWith("\n") ? result.stdout : result.stdout + "\n");
   const show = (value) => {
     if (value < 0) return String(value);
@@ -303,6 +313,14 @@ async function cmdRecord(values, positionals) {
 	return 0;
 }
 
+function printTrapped(trap) {
+	for (const rule of trap ?? []) {
+		if (!rule.matched) continue;
+		const call = rule.nr === -1 ? "any syscall" : syscallName(rule.nr);
+		console.log(`  trapped   ${call}${rule.path ? ":" + rule.path : ""} -> ${errnoName(rule.err)} x${rule.matched}`);
+	}
+}
+
 async function cmdRewind(values, positionals) {
 	const [dir, ...rest] = positionals;
 	if (!dir) throw new Error("rewind needs a journal: armory rewind DIR --at N -- COMMAND");
@@ -325,10 +343,11 @@ async function cmdRewind(values, positionals) {
 		kernel: values.kernel,
 		store: values.store ? new ChunkStore(values.store) : undefined,
 		trace: values.trace,
+		fails: values.fail ?? [],
 		timeoutMs: Number(values.timeout),
 	});
 	if (values.json) {
-		console.log(JSON.stringify({ checkpoint: result.checkpoint, result: result.result, events: result.events }, null, 2));
+		console.log(JSON.stringify({ checkpoint: result.checkpoint, result: result.result, events: result.events, trap: result.trap }, null, 2));
 		return result.result?.exitCode ?? 0;
 	}
 	const entry = result.checkpoint;
@@ -338,6 +357,7 @@ async function cmdRewind(values, positionals) {
 		if (output) console.log(output.split("\n").map((line) => `  ${line}`).join("\n"));
 		console.log(`  exit ${result.result.exitCode ?? result.result.signal}`);
 	}
+	printTrapped(result.trap);
 	if (values.trace) {
 		printTraceSummary(result.events);
 		if (result.dropped) console.log(`  dropped ${result.dropped} records`);
@@ -390,6 +410,7 @@ async function main() {
       "only-nr": { type: "string" },
       every: { type: "string", default: "1000" },
       "max-checkpoints": { type: "string", default: "64" },
+      fail: { type: "string", multiple: true },
       at: { type: "string" },
       list: { type: "boolean", default: false },
       timeout: { type: "string", default: "600000" },

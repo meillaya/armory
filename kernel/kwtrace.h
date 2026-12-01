@@ -73,9 +73,39 @@ struct kw_trace {
 	struct kw_trace_ring rings[NR_CPUS] ____cacheline_aligned;
 };
 
+/*
+ * The host's syscall gate: rules the host writes, checked on the syscall path
+ * before the call runs. A matching rule makes the call return an error the
+ * host chose, without the call itself running (the trap record says so), which
+ * is what makes a replayed run diverge on purpose.
+ */
+#define KW_TRAP_VERSION		1
+#define KW_TRAP_RULES		16
+#define KW_TRAP_PATH		KW_TRACE_PATH
+
+struct kw_trap_rule {
+	s32 nr;			/* -1: every syscall */
+	u32 count;		/* 0: every time; else how many calls it catches */
+	s32 err;		/* the positive errno the call returns */
+	u32 matched;		/* kernel: calls it caught, for the host to read */
+	char path[KW_TRAP_PATH];	/* "" = any; else the call's path must equal it */
+};
+
+struct kw_trap {
+	u32 version;
+	u32 on;			/* host: 1 = check the rules */
+	u32 nr_rules;
+	u32 _pad;
+	struct kw_trap_rule rules[KW_TRAP_RULES];
+};
+
 struct pt_regs;
 
 extern struct kw_trace kw_trace;
+extern struct kw_trap kw_trap;
+
+/* True when a rule caught this call (x0 is set to -errno then). */
+bool kw_trap_syscall(struct pt_regs *regs, long nr);
 
 static __always_inline bool kw_trace_active(void)
 {

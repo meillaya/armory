@@ -99,6 +99,21 @@ edit(
     "traps.c exit hook",
 )
 
+# The host's gate, after the tracer/seccomp hooks and around the call.
+edit(
+    traps,
+    """			regs->user.x[0] = ((syscall_t)sys_call_table[nr])(regs);
+			ran = true;
+		} else {""",
+    """			if (!kw_trap_syscall(regs, nr)) {
+				regs->user.x[0] = ((syscall_t)sys_call_table[nr])(regs);
+				ran = true;
+			}
+		} else {""",
+    "kw_trap_syscall",
+    "traps.c trap hook",
+)
+
 edit(
     tree / "arch/wasm/kernel/Makefile",
     "obj-y += prof.o\n",
@@ -113,6 +128,14 @@ edit(
     "LDFLAGS_vmlinux += --export=_end --export=kw_prof --export=kw_trace\n",
     "--export=kw_trace",
     "link exports",
+)
+
+edit(
+    tree / "arch/wasm/Makefile",
+    "LDFLAGS_vmlinux += --export=_end --export=kw_prof --export=kw_trace\n",
+    "LDFLAGS_vmlinux += --export=_end --export=kw_prof --export=kw_trace --export=kw_trap\n",
+    "--export=kw_trap",
+    "link exports (trap)",
 )
 
 # CONFIG_SMP: the generic header's prototype of arch_exit_to_user_mode_schedule

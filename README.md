@@ -47,7 +47,7 @@ node src/cli.mjs trace --kernel kernels/kwtrace.wasm -- 'cat /etc/passwd'
 | `trace` | Boot the traced kernel, run `CMD`, and print every syscall it made, with the paths it named. |
 | `serve [ARTIFACT\|DIR]` | Put the rack in a browser tab: a local page that restores machines in Web Workers and caches snapshot chunks in OPFS. `--port`, `--host`, `--store`, `--kernel`. |
 | `record DIR -- CMD` | Run `CMD` on the traced kernel and write a journal: its syscall trace, plus a checkpoint snapshot every `--every` records, one before the command and one after it. `--max-checkpoints` (default 64) bounds how many are kept. |
-| `rewind DIR --at N -- CMD` | Restore the last checkpoint at or before record `N` and run `CMD` in that machine. `--list` prints the checkpoints, `--trace` the replay's syscalls. |
+| `rewind DIR --at N -- CMD` | Restore the last checkpoint at or before record `N` and run `CMD` in that machine. `--list` prints the checkpoints, `--trace` the replay's syscalls, `--fail RULE` makes a syscall answer an error. |
 
 `--store DIR` (or `$ARMORY_STORE`) picks the chunk store; `--kernel FILE` picks
 the kernel (`kernels/kwtrace.wasm`, or `$ARMORY_KERNEL`, for the tapped one).
@@ -114,6 +114,21 @@ Snapshots are taken while the command runs: the kernel yields to the host every
 hold 8192 records per CPU; `--every` below that keeps a busy run from dropping
 records, and the journal reports what did drop.
 
+A rewind can also make the replay take the other branch. `--fail` writes a rule
+the kernel checks on the syscall path: a matching call does not run, and returns
+the error instead. So a command that succeeded in the recording can fail on
+demand, and the trace shows the call with its injected error:
+
+```sh
+node src/cli.mjs rewind run --at 1200 --fail openat:/tmp/w/f=EACCES -- 'cat /tmp/w/f'
+# cat: can't open '/tmp/w/f': Permission denied
+```
+
+`--fail` takes `SYSCALL[:PATH][=ERRNO]` (`*` for any syscall, the errno defaults
+to `EACCES`, `count` limits how many calls it catches), up to 16 rules. It is
+the same tap, one more field: no ptrace, no seccomp, no eBPF, nothing for the
+guest to detect.
+
 ## In a browser
 
 ```sh
@@ -154,9 +169,10 @@ v0. Known limits:
   kernel's memory: the page can fire traced artifacts and show the trace they
   carry, but it cannot record a new trace from a restored machine yet.
 - a replay is not deterministic in general: the clock and process ids are the
-  machine's, not the recording's. Making a replayed run diverge on purpose (a
-  syscall answering `EACCES`, say) needs the kernel-side enforcement hook, which
-  is the next step after the journal.
+  machine's, not the recording's. `--fail` injects a syscall error, but replaying
+  external input (stdin, the network) is not recorded yet.
+- the gate answers a syscall with an error; it cannot rewrite its arguments or
+  its successful result yet (a path redirect, a shorter read).
 - a traced artifact records from after boot: the boot's own syscalls are not in
   it.
 

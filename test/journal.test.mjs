@@ -51,4 +51,10 @@ test("a recorded run keeps checkpoints inside it, and a rewind sees the machine 
 	// The replay ran in the traced kernel too, so the rewind can report its syscalls.
 	const traced = await rewind(dir, { at: entry.events, command: "cat /tmp/w/f", store, trace: true });
 	assert.ok(traced.events.length > 0, "no syscalls in the replay");
+
+	// And a rule can make the replayed run take the other branch.
+	const denied = await rewind(dir, { at: entry.events, command: "cat /tmp/w/f", store, fails: ["openat:/tmp/w/f=EACCES"] });
+	assert.notEqual(denied.result.exitCode, 0);
+	assert.match(denied.result.stderr, /Permission denied/);
+	assert.ok(denied.trap[0].matched >= 1);
 });

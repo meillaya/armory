@@ -25,6 +25,10 @@
 #include <asm/unistd.h>
 #include <asm/kwtrace.h>
 
+struct kw_trap kw_trap = {
+	.version = KW_TRAP_VERSION,
+};
+
 struct kw_trace kw_trace = {
 	.version = KW_TRACE_VERSION,
 	.only_nr = -1,
@@ -76,6 +80,37 @@ static void kw_trace_name(char *dst, long nr, const struct pt_regs *regs)
 	if (n < 0)
 		dst[0] = 0;
 	dst[KW_TRACE_PATH - 1] = 0;
+}
+
+/*
+ * The host's gate: a matching rule answers the call with an error and keeps it
+ * from running. Checked after the tracer/seccomp hooks, so a call they skipped
+ * is not gated again.
+ */
+bool kw_trap_syscall(struct pt_regs *regs, long nr)
+{
+	char path[KW_TRAP_PATH];
+	u32 i;
+
+	if (!READ_ONCE(kw_trap.on))
+		return false;
+	if (READ_ONCE(kw_trap.nr_rules) > KW_TRAP_RULES)
+		return false;
+	kw_trace_name(path, nr, regs);
+	for (i = 0; i < READ_ONCE(kw_trap.nr_rules); i++) {
+		struct kw_trap_rule *rule = &kw_trap.rules[i];
+
+		if (rule->nr >= 0 && rule->nr != nr)
+			continue;
+		if (rule->path[0] && strncmp(rule->path, path, KW_TRAP_PATH))
+			continue;
+		if (rule->count && READ_ONCE(rule->matched) >= rule->count)
+			continue;
+		WRITE_ONCE(rule->matched, rule->matched + 1);
+		regs->user.x[0] = -(long)rule->err;
+		return true;
+	}
+	return false;
 }
 
 static void kw_trace_record(u8 kind, long nr, const struct pt_regs *regs,

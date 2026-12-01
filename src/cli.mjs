@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { fire, show, snap } from "./rack.mjs";
+import { syscallName, traceCommand } from "./traced.mjs";
 
 const HELP = `armory — a rack of ready-to-fire Linux machines
 
@@ -15,12 +16,16 @@ Usage:
   armory fire FILE [-n COUNT] [--json] -- COMMAND
   armory show FILE [--json]
   armory demo [-n COUNT]
+  armory trace [--kernel FILE] [--only-nr N] [--max N] [--json] -- COMMAND
   armory --help | --version
 
 snap freezes one real Linux kernel into a single .armory file. fire restores
 COUNT independent machines from it and runs COMMAND in each; every machine sees
 its index as $ARMORY_MACHINE. The default distro is "none" (the base busybox
-system, no download); "alpine" and "debian" fetch a distro image once.`;
+system, no download); "alpine" and "debian" fetch a distro image once.
+
+trace boots the traced kernel (default kernels/kwtrace.wasm, or $ARMORY_KERNEL)
+and prints the syscalls COMMAND made, with the paths they named.`;
 
 const kb = (bytes) => `${(bytes / 1024).toFixed(1)} KiB`;
 const mib = (bytes) => `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
@@ -91,6 +96,56 @@ async function cmdShow(values, positionals) {
   return 0;
 }
 
+async function cmdTrace(values, positionals) {
+  const command = positionals.join(" ");
+  if (!command) throw new Error("trace needs a command: armory trace -- COMMAND");
+  const kernel = values.kernel ?? process.env.ARMORY_KERNEL ?? "kernels/kwtrace.wasm";
+  const onlyNr = values["only-nr"] === undefined ? -1 : Number(values["only-nr"]);
+  const max = Number(values.max);
+  const { result, events, elapsedMs, dropped } = await traceCommand(kernel, command, {
+    memoryMiB: Number(values.memory),
+    onlyNr,
+  });
+
+  // Pair each enter with its exit so a row can show the return value.
+  const pending = new Map();
+  const rows = [];
+  for (const event of events) {
+    const key = event.pid + ":" + event.nr;
+    if (event.kind === "enter") {
+      const row = { ...event, ret: undefined };
+      pending.set(key, row);
+      rows.push(row);
+    } else if (pending.has(key)) {
+      pending.get(key).ret = event.ret;
+      pending.delete(key);
+    }
+  }
+  const t0 = events.length ? events[0].ts : 0;
+
+  if (values.json) {
+    console.log(JSON.stringify({ command, exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, elapsedMs, dropped, syscalls: rows }, null, 2));
+    return result.exitCode ?? 0;
+  }
+  console.log(
+    `trace: exit ${result.exitCode} in ${elapsedMs} ms, ${rows.length} syscalls, ${dropped} dropped (kernel ${values.kernel ?? "default"})`,
+  );
+  if (result.stdout.trim()) process.stdout.write(result.stdout.endsWith("\n") ? result.stdout : result.stdout + "\n");
+  const show = (value) => {
+    if (value < 0) return String(value);
+    if (value > 4095) return "0x" + value.toString(16);
+    return String(value);
+  };
+  for (const row of rows.slice(0, max)) {
+    const at = ((row.ts - t0) / 1e6).toFixed(2).padStart(8);
+    const ret = row.ret === undefined ? "" : ` = ${show(row.ret)}`;
+    const name = row.name ? ` ${row.name}` : "";
+    console.log(`  ${at}ms [${row.cpu}] ${row.comm}:${row.pid} ${syscallName(row.nr)}(${row.args.slice(0, 3).map(show).join(", ")})${name}${ret}`);
+  }
+  if (rows.length > max) console.log(`  ... ${rows.length - max} more`);
+  return result.exitCode ?? 0;
+}
+
 async function cmdDemo(values) {
   const dir = await mkdtemp(join(tmpdir(), "armory-demo-"));
   const out = join(dir, "base.armory");
@@ -116,6 +171,10 @@ async function main() {
       cpus: { type: "string", default: "1" },
       note: { type: "string" },
       count: { type: "string", short: "n", default: "4" },
+      kernel: { type: "string" },
+      "only-nr": { type: "string" },
+      memory: { type: "string", default: "1024" },
+      max: { type: "string", default: "200" },
       json: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
       version: { type: "boolean", default: false },
@@ -140,6 +199,8 @@ async function main() {
       return await cmdFire(values, rest);
     case "show":
       return await cmdShow(values, rest);
+    case "trace":
+      return await cmdTrace(values, rest);
     case "demo":
       return await cmdDemo(values);
     default:

@@ -1,0 +1,90 @@
+# The syscall tap
+
+`armory trace` reads syscalls from a kernel that records them. The kernel is a
+stock [unkernel](https://github.com/pithings/unkernel) build (Linux 7.x compiled
+to WebAssembly) plus one patch, in the same spirit as its own `kwprof` profiler:
+
+| Piece | What it does |
+|---|---|
+| `arch/wasm/include/asm/kwtrace.h` | `struct kw_trace`: the rings, the filters, the record layout the host reads |
+| `arch/wasm/kernel/kwtrace.c` | appends enter/exit records; copies the path a syscall names into the record |
+| `arch/wasm/kernel/traps.c` | two calls in `do_syscall()`: one before the tracer hooks, one after the call |
+| `arch/wasm/kernel/Makefile` | `obj-y += kwtrace.o` |
+| `arch/wasm/Makefile` | `--export=kw_trace`, next to `--export=kw_prof` |
+
+The host never calls into the guest for a record. Each CPU writes its own ring
+in the guest's linear memory (`head` published with release, records appended
+without locks, full rings counted as dropped) and the host is the single
+consumer: it reads by offset, owns each ring's `tail`, and sets `flags` and the
+filters. That is how `kwprof` works, and it means a syscall costs the guest a
+copy into its own memory, not a trap to the host.
+
+The record carries the arguments as the user passed them, the return value, the
+thread and process ids, `comm`, and one path: for `openat`, `execve`,
+`newfstatat`, `statx`, `unlinkat`, `mkdirat`, `renameat*`, `readlinkat`,
+`linkat`, `symlinkat`, `execveat`, `openat2`, `faccessat{,2}` and `chdir`, the
+path is copied from the user buffer on entry (`strncpy_from_user`), so the host
+does not chase a pointer into another process or a later state.
+
+## Build it
+
+The toolchain is the hard part; use the versions unkernel pins.
+
+```sh
+git clone https://github.com/pithings/unkernel
+cd unkernel
+git checkout ad23026              # the commit this patch was written against
+
+# Prereqs: clang 22 (23 breaks the SMP kernel), zig 0.16.x, cmake, ninja, bc,
+# node 24, plus what setup.sh checks.
+./setup.sh                        # stock build: patched wasm-ld, kwemu, kernel, bundle
+
+python3 ../armory/kernel/apply.py vendor/src/linux-wasm-kernel
+git -C vendor/src/linux-wasm-kernel commit -qam "wasm: add kwtrace, a syscall tap for the host"
+
+kernel/build.sh kernel           # UP kernel + its 32-bit lowering
+kernel/build.sh smp              # SMP kernel + its 32-bit lowering
+kernel/build.sh lower            # the 32-bit memory build the host runs
+kernel/build.sh datadisk         # the bundle's data disk template
+kernel/build.sh base             # base initramfs + the bundle
+
+cp vendor/build/bundle/unkernel.wasm ../armory/kernels/kwtrace.wasm
+```
+
+Then:
+
+```sh
+cd ../armory
+node src/cli.mjs trace -- 'cat /etc/hostname; ls /etc'
+```
+
+`apply.py` is idempotent by refusal: it asserts the tree is an unkernel kernel
+tree and that the include is not already there.
+
+## ABI
+
+`struct kw_trace` starts with:
+
+| Offset | Field |
+|---|---|
+| 0 | `version` (1) |
+| 4 | `flags` (host: 1 record entries, 2 also exits) |
+| 8 | `only_nr` (-1 = all) |
+| 12 | `filter_tgid` (0 = all) |
+| 16 | `nr_rings` |
+| 20 | `ring_size` (records per ring) |
+| 24 | `rec_size` |
+| 28 | `ring_stride` |
+| 32 | `rings_off` |
+
+Each ring starts with `head`, `dropped` and (at +32) the host-owned `tail`;
+records start at +64. A record is 232 bytes: `ts`, `nr`, `ret`, `args[6]`,
+`pid`, `tgid`, `cpu`, `kind`, `flags`, `comm[16]`, `name[128]`.
+
+The version is checked on attach (`src/trace.mjs`), so a kernel built with a
+different ABI fails loudly instead of printing garbage.
+
+## License
+
+The kernel patch is GPL-2.0-only, like the kernel; the armory host stays
+MIT OR Apache-2.0.

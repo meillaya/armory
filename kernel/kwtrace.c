@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Syscall tracing for the host (js/core/trace.ts).
+ *
+ * One ring per CPU, written with interrupts off on the syscall path and read
+ * by the host, as kw_prof does it (asm/kwprof.h): the guest publishes head
+ * with release, the host owns tail, and a full ring counts the record as
+ * dropped instead of overwriting what the host has not read.
+ *
+ * A record carries the arguments as the user passed them and, for the calls
+ * that name a path, the path itself: it is copied from the user buffer on
+ * entry, while the task's address space is the current one, so the host can
+ * read it without chasing a pointer into another process or a later state.
+ */
+
+#include <linux/kernel.h>
+#include <linux/ktime.h>
+#include <linux/pid.h>
+#include <linux/sched.h>
+#include <linux/smp.h>
+#include <linux/stddef.h>
+#include <linux/string.h>
+#include <linux/uaccess.h>
+#include <asm/ptrace.h>
+#include <asm/unistd.h>
+#include <asm/kwtrace.h>
+
+struct kw_trace kw_trace = {
+	.version = KW_TRACE_VERSION,
+	.only_nr = -1,
+	.nr_rings = NR_CPUS,
+	.ring_size = KW_TRACE_RING,
+	.rec_size = sizeof(struct kw_trace_rec),
+	.ring_stride = sizeof(struct kw_trace_ring),
+	.rings_off = offsetof(struct kw_trace, rings),
+};
+
+/* The path argument of the syscalls that name one, 0 for the others. */
+static u64 kw_trace_path_arg(long nr, const struct pt_regs *regs)
+{
+	switch (nr) {
+	case __NR_openat:
+	case __NR_openat2:
+	case __NR_execveat:
+	case __NR_newfstatat:
+	case __NR_statx:
+	case __NR_faccessat:
+	case __NR_faccessat2:
+	case __NR_unlinkat:
+	case __NR_mkdirat:
+	case __NR_renameat:
+	case __NR_renameat2:
+	case __NR_readlinkat:
+	case __NR_linkat:
+	case __NR_symlinkat:
+		return regs->user.x[1];
+	case __NR_execve:
+	case __NR_chdir:
+		return regs->user.x[0];
+	default:
+		return 0;
+	}
+}
+
+static void kw_trace_name(char *dst, long nr, const struct pt_regs *regs)
+{
+	u64 arg = kw_trace_path_arg(nr, regs);
+	const char __user *src;
+	long n;
+
+	dst[0] = 0;
+	if (!arg)
+		return;
+	src = (const char __user *)(unsigned long)arg;
+	n = strncpy_from_user(dst, src, KW_TRACE_PATH - 1);
+	if (n < 0)
+		dst[0] = 0;
+	dst[KW_TRACE_PATH - 1] = 0;
+}
+
+static void kw_trace_record(u8 kind, long nr, const struct pt_regs *regs,
+			    long ret, bool ran)
+{
+	unsigned int cpu = smp_processor_id();
+	struct kw_trace_ring *r = &kw_trace.rings[cpu];
+	struct kw_trace_rec *rec;
+	u32 head = r->head;
+	int i;
+
+	if (head - smp_load_acquire(&r->tail) >= KW_TRACE_RING) {
+		WRITE_ONCE(r->dropped, r->dropped + 1);
+		return;
+	}
+	rec = &r->rec[head % KW_TRACE_RING];
+	rec->ts = ktime_get_ns();
+	rec->nr = nr;
+	rec->ret = ret;
+	rec->pid = task_pid_nr(current);
+	rec->tgid = task_tgid_nr(current);
+	rec->cpu = cpu;
+	rec->kind = kind;
+	rec->flags = ran ? KW_TRACE_REC_RAN : 0;
+	memcpy(rec->comm, current->comm, sizeof(rec->comm));
+	rec->name[0] = 0;
+	if (kind == KW_TRACE_ENTER) {
+		BUILD_BUG_ON(ARRAY_SIZE(rec->args) < 6);
+		for (i = 0; i < 6; i++)
+			rec->args[i] = regs->user.x[i];
+		kw_trace_name(rec->name, nr, regs);
+	} else {
+		for (i = 0; i < 6; i++)
+			rec->args[i] = 0;
+	}
+	smp_store_release(&r->head, head + 1);
+}
+
+static bool kw_trace_wanted(long nr)
+{
+	if (!kw_trace_active())
+		return false;
+	if (kw_trace.only_nr >= 0 && kw_trace.only_nr != nr)
+		return false;
+	if (kw_trace.filter_tgid && kw_trace.filter_tgid != task_tgid_nr(current))
+		return false;
+	return true;
+}
+
+void kw_trace_syscall_enter(struct pt_regs *regs, long nr)
+{
+	if (!kw_trace_wanted(nr))
+		return;
+	kw_trace_record(KW_TRACE_ENTER, nr, regs, 0, true);
+}
+
+void kw_trace_syscall_exit(struct pt_regs *regs, long nr, bool ran)
+{
+	if (!kw_trace_wanted(nr))
+		return;
+	if (!(READ_ONCE(kw_trace.flags) & KW_TRACE_EXITS))
+		return;
+	kw_trace_record(KW_TRACE_EXIT, nr, regs, (long)regs->user.x[0], ran);
+}

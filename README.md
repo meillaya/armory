@@ -25,6 +25,12 @@ node src/cli.mjs show base.armory
 node src/cli.mjs demo -n 4
 ```
 
+`trace` runs on a kernel with the syscall tap (`kernel/README.md`):
+
+```sh
+node src/cli.mjs trace --kernel kernels/kwtrace.wasm -- 'cat /etc/hostname; ls /etc'
+```
+
 ## Commands
 
 | Command | What it does |
@@ -33,6 +39,7 @@ node src/cli.mjs demo -n 4
 | `fire FILE -n N -- CMD` | Restore N independent machines from `FILE` and run `CMD` in each. Each machine sees its index as `$ARMORY_MACHINE`. `--json` for machine output. |
 | `show FILE` | Print the artifact header: kernel, distro, size, checksum. |
 | `demo` | snap + fire + a summary, with timings. |
+| `trace` | Boot the traced kernel, run `CMD`, and print every syscall it made, with the paths it named. |
 
 ## The artifact
 
@@ -45,12 +52,33 @@ Restoring needs the same disks the snapshot was taken with; for a distro image
 that means the same image file. armory re-fetches it from the unkernel cache
 when a distro is named in the header.
 
+## Tracing
+
+`armory trace` does not use eBPF, ptrace, or any host kernel facility. The kernel
+is ours, so the tap is compiled into it: `arch/wasm/kernel/kwtrace.c` appends one
+record per user syscall entry and exit to a lock-free ring per CPU in the guest's
+own memory, and the host reads those rings through the wasm memory it already
+owns. That is why it works on any host (Linux, macOS, a browser tab) and on any
+kernel: there is no kernel version to support, no BTF, no verifier, and no root.
+
+Each record carries the arguments, the return value, the thread and process, and
+the path the syscall named (`openat`, `execve`, `statx`, ...), copied into the
+record on entry, so a trace is readable without chasing pointers.
+
+The traced kernel is a build artifact, not a dependency: `kernel/` holds the
+patch, `kernel/README.md` how to build it, and `kernels/kwtrace.wasm` is where
+`trace` looks by default (`$ARMORY_KERNEL` or `--kernel` also work).
+
 ## Status
 
 v0. Known limits:
 
 - machines run in one process; CPU-heavy work across many machines will want
   worker threads (unkernel has a worker entry point).
+- the traced kernel is single-CPU: unkernel's SMP build fails at the pinned
+  commit (`static declaration of 'kw_exit_to_user_schedule' follows non-static`
+  in `arch/wasm/include/asm/entry-common.h` under `CONFIG_SMP`), so the bundle
+  boots one CPU. The UP build is unaffected.
 - `fire` needs the artifact's distro image on disk again; there is no
   in-artifact distro yet.
 - no browser page yet; the SDK is the same, so it is the next step.

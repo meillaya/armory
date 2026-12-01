@@ -1,6 +1,9 @@
 # armory artifacts are machines, not sources
 *.armory
 
+# The traced kernel is built, not committed (kernel/README.md)
+kernels/
+
 # Node
 node_modules/
 npm-debug.log*

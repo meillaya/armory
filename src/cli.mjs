@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { artifactSize } from "./artifact.mjs";
+import { readJournal, record, rewind } from "./journal.mjs";
 import { fire, show, snap } from "./rack.mjs";
 import { ChunkStore } from "./store.mjs";
 import { serve } from "./serve.mjs";
@@ -23,6 +24,9 @@ Usage:
   armory demo [-n COUNT]
   armory trace [--kernel FILE] [--cpus N] [--only-nr N] [--max N] [--json] -- COMMAND
   armory serve [ARTIFACT|DIR] [--port N] [--host HOST] [--store DIR] [--kernel FILE]
+  armory record DIR [--every N] [--max-checkpoints N] [--memory MiB] [--cpus N]
+                    [--setup CMD] [--kernel FILE] [--distro NAME] [--store DIR] -- COMMAND
+  armory rewind DIR [--list] [--at N] [--trace] [--json] [--kernel FILE] -- [COMMAND]
   armory --help | --version
 
 snap freezes one real Linux kernel into a single .armory file. fire restores
@@ -40,7 +44,12 @@ and prints the syscalls COMMAND made, with the paths they named.
 
 serve hands a browser page the artifacts of a directory (or one file), their
 snapshot chunks, and the kernels they were frozen on; the page fires machines
-in tabs, one Web Worker each, and keeps chunks in OPFS. Open the printed URL.`;
+in tabs, one Web Worker each, and keeps chunks in OPFS. Open the printed URL.
+
+record runs COMMAND on the traced kernel and writes a journal: the syscall
+trace, plus a checkpoint snapshot every N records (and one before and after
+the command). rewind restores the last checkpoint at or before --at and runs a
+command in that machine — the files, processes and clock of that moment.`;
 
 const kb = (bytes) => `${(bytes / 1024).toFixed(1)} KiB`;
 const mib = (bytes) => `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
@@ -256,6 +265,86 @@ async function cmdServe(values, positionals) {
 	return 0;
 }
 
+async function cmdRecord(values, positionals) {
+	const [dir, ...rest] = positionals;
+	if (!dir) throw new Error("record needs a directory: armory record DIR -- COMMAND");
+	const command = rest.join(" ");
+	if (!command) throw new Error("record needs a command after --");
+	const result = await record(dir, {
+		command,
+		every: Number(values.every),
+		memory: Number(values.memory),
+		cpus: Number(values.cpus),
+		setup: values.setup,
+		kernel: values.kernel,
+		distro: values.distro,
+		store: values.store ? new ChunkStore(values.store) : undefined,
+		timeoutMs: Number(values.timeout),
+		maxCheckpoints: Number(values["max-checkpoints"]),
+	});
+	const journal = result.journal;
+	if (values.json) {
+		console.log(JSON.stringify(journal, null, 2));
+		return 0;
+	}
+	console.log(`record ${dir}`);
+	console.log(`  command     ${command}`);
+	console.log(`  kernel      ${journal.kernel.release} (${journal.kernel.source}${journal.kernel.path ? ": " + journal.kernel.path : ""})`);
+	console.log(`  syscalls    ${journal.events} records${journal.dropped ? `, ${journal.dropped} DROPPED` : ""}`);
+	if (journal.result) console.log(`  command     exit ${journal.result.exitCode}`);
+	if (journal.error) console.log(`  command     failed: ${journal.error}`);
+	console.log(`  checkpoints ${journal.checkpoints.length}`);
+	for (const entry of journal.checkpoints) {
+		const inherited = entry.inherited ? ` (${entry.inherited} chunks inherited)` : "";
+		console.log(`    #${entry.index}  ${String(entry.events).padStart(6)} records  ${mib(entry.bytes)}  ${entry.artifact}${inherited}`);
+	}
+	for (const warning of journal.warnings ?? []) console.log(`  warning     ${warning}`);
+	for (const failure of journal.failures) console.log(`  warning     ${failure}`);
+	return 0;
+}
+
+async function cmdRewind(values, positionals) {
+	const [dir, ...rest] = positionals;
+	if (!dir) throw new Error("rewind needs a journal: armory rewind DIR --at N -- COMMAND");
+	const { journal } = await readJournal(dir);
+	const command = rest.join(" ");
+	if (values.list || !command) {
+		console.log(`${dir}`);
+		console.log(`  command     ${journal.command}`);
+		console.log(`  kernel      ${journal.kernel.release} (${journal.kernel.source}${journal.kernel.path ? ": " + journal.kernel.path : ""})`);
+		console.log(`  syscalls    ${journal.events} records${journal.dropped ? `, ${journal.dropped} dropped` : ""}`);
+		for (const entry of journal.checkpoints) {
+			console.log(`    #${entry.index}  ${String(entry.events).padStart(6)} records  guest ${entry.guestMs} ms  ${entry.artifact}`);
+		}
+		if (!command) console.log("  rewind to one with: armory rewind DIR --at N -- COMMAND");
+		return 0;
+	}
+	const result = await rewind(dir, {
+		at: values.at === undefined ? undefined : Number(values.at),
+		command,
+		kernel: values.kernel,
+		store: values.store ? new ChunkStore(values.store) : undefined,
+		trace: values.trace,
+		timeoutMs: Number(values.timeout),
+	});
+	if (values.json) {
+		console.log(JSON.stringify({ checkpoint: result.checkpoint, result: result.result, events: result.events }, null, 2));
+		return result.result?.exitCode ?? 0;
+	}
+	const entry = result.checkpoint;
+	console.log(`rewind ${dir} -> #${entry.index} (${entry.events} records, guest ${entry.guestMs} ms)`);
+	if (result.result) {
+		const output = (result.result.stdout + result.result.stderr).replace(/\n+$/, "");
+		if (output) console.log(output.split("\n").map((line) => `  ${line}`).join("\n"));
+		console.log(`  exit ${result.result.exitCode ?? result.result.signal}`);
+	}
+	if (values.trace) {
+		printTraceSummary(result.events);
+		if (result.dropped) console.log(`  dropped ${result.dropped} records`);
+	}
+	return result.result?.exitCode ?? 0;
+}
+
 async function cmdDemo(values) {
   const dir = await mkdtemp(join(tmpdir(), "armory-demo-"));
   const out = join(dir, "base.armory");
@@ -299,6 +388,11 @@ async function main() {
       base: { type: "string" },
       store: { type: "string" },
       "only-nr": { type: "string" },
+      every: { type: "string", default: "1000" },
+      "max-checkpoints": { type: "string", default: "64" },
+      at: { type: "string" },
+      list: { type: "boolean", default: false },
+      timeout: { type: "string", default: "600000" },
       port: { type: "string", short: "p", default: "8080" },
       host: { type: "string", default: "127.0.0.1" },
       memory: { type: "string", default: "1024" },
@@ -331,6 +425,10 @@ async function main() {
       return await cmdTrace(values, rest);
     case "serve":
       return await cmdServe(values, rest);
+    case "record":
+      return await cmdRecord(values, rest);
+    case "rewind":
+      return await cmdRewind(values, rest);
     case "demo":
       return await cmdDemo(values);
     default:

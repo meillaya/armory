@@ -1,0 +1,54 @@
+import assert from "node:assert/strict";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { checkpointAt, readJournal, record, rewind } from "../src/journal.mjs";
+import { ChunkStore } from "../src/store.mjs";
+
+const kernel = process.env.ARMORY_KERNEL;
+const skip = kernel ? false : "set ARMORY_KERNEL to a traced kernel (kernel/README.md)";
+
+test("checkpointAt picks the last checkpoint at or before a record count", () => {
+	const journal = { checkpoints: [{ index: 0, events: 0 }, { index: 1, events: 100 }, { index: 2, events: 250 }] };
+	assert.equal(checkpointAt(journal, 0).index, 0);
+	assert.equal(checkpointAt(journal, 120).index, 1);
+	assert.equal(checkpointAt(journal, 249).index, 1);
+	assert.equal(checkpointAt(journal, 250).index, 2);
+	assert.equal(checkpointAt(journal, 9999).index, 2);
+	assert.equal(checkpointAt(journal, undefined).index, 2);
+	assert.equal(checkpointAt({ checkpoints: [] }, 10), null);
+});
+
+test("a recorded run keeps checkpoints inside it, and a rewind sees the machine of that moment", { timeout: 300_000, skip }, async () => {
+	const home = await mkdtemp(join(tmpdir(), "armory-journal-"));
+	const store = new ChunkStore(join(home, "store"));
+	const dir = join(home, "run");
+	const command = "mkdir -p /tmp/w; i=0; while [ $i -lt 40 ]; do echo $i > /tmp/w/f; cat /tmp/w/f > /dev/null; i=$((i+1)); done";
+	const recorded = await record(dir, { command, every: 400, memory: 256, kernel, store, timeoutMs: 120_000 });
+	const { journal } = await readJournal(dir);
+	assert.ok(journal.events > 0, "no syscalls recorded");
+	assert.equal(journal.dropped, 0, "the trace lost records (grow the rings or checkpoint more often)");
+	assert.ok(journal.checkpoints.length >= 2, `only ${journal.checkpoints.length} checkpoints`);
+	assert.ok(journal.checkpoints[0].events <= 50, `the first checkpoint is early (${journal.checkpoints[0].events} records)`);
+	const middle = journal.checkpoints.filter((entry) => entry.events > 0 && entry.events < journal.events);
+	assert.ok(middle.length > 0, `no checkpoint inside the run (events: ${journal.checkpoints.map((entry) => entry.events).join(", ")})`);
+
+	// The final checkpoint is the finished machine: the loop left 39 behind.
+	const finished = await rewind(dir, { at: journal.events, command: "cat /tmp/w/f", store });
+	assert.equal(finished.result.exitCode, 0);
+	assert.equal(finished.result.stdout.trim(), "39");
+
+	// A checkpoint from the middle has an earlier value — the file as it was.
+	const entry = middle[Math.floor(middle.length / 2)];
+	const early = await rewind(dir, { at: entry.events, command: "cat /tmp/w/f", store });
+	assert.equal(early.result.exitCode, 0);
+	const value = Number(early.result.stdout.trim());
+	assert.ok(Number.isInteger(value) && value >= 0 && value < 39, `the rewound machine saw ${value}`);
+	assert.equal(early.checkpoint.index, entry.index);
+
+	// The replay ran in the traced kernel too, so the rewind can report its syscalls.
+	const traced = await rewind(dir, { at: entry.events, command: "cat /tmp/w/f", store, trace: true });
+	assert.ok(traced.events.length > 0, "no syscalls in the replay");
+});

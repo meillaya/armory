@@ -1,0 +1,325 @@
+// A journal: one run of a command on a traced machine, recorded as a chain of
+// checkpoint snapshots plus the syscall trace that indexes them. Any checkpoint
+// can be restored and continued — or the same command run again from an earlier
+// point — because the whole machine state is in the snapshot.
+//
+//   run/
+//     journal.json          the header: command, kernel, checkpoints, trace
+//     trace.jsonl           every syscall record of the run
+//     snapshots/000.armory  checkpoint 0 (a normal artifact, chunks in the store)
+//     snapshots/001.armory  checkpoint 1 (a delta against 000)
+//     ...
+//
+// Checkpoints are taken while the command runs: the kernel's trace rings are
+// drained in the snapshot's commit (the machine is held at that exact point),
+// then the machine continues. The ring size bounds how many records a busy
+// stretch can hold between two times the host gets to run; `dropped` says what
+// did not fit.
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { join, relative, resolve } from "node:path";
+
+import { createKernel, decodeSnapshot, encodeSnapshot, fetchDistro } from "unkernel";
+
+import { readArtifact, writeArtifact } from "./artifact.mjs";
+import { ChunkStore, sha256 } from "./store.mjs";
+import { attachTrace } from "./trace.mjs";
+
+export const JOURNAL_FORMAT = "armory/journal/1";
+export const JOURNAL_FILE = "journal.json";
+
+const exists = async (path) => {
+	try {
+		await stat(path);
+		return true;
+	} catch {
+		return false;
+	}
+};
+
+async function distroImage(name) {
+	if (!name || name === "none") return undefined;
+	return await fetchDistro(name);
+}
+
+/**
+ * Boot the traced kernel, run `command`, and write a journal of it: one
+ * checkpoint every `every` syscall records (plus one before the command and one
+ * at its end), each a delta against the previous, and the whole trace.
+ */
+export async function record(
+	dir,
+	{ command, every = 1000, memory = 512, cpus = 1, setup, kernel, distro = "none", store, timeoutMs = 600_000, maxCheckpoints = 64 } = {},
+) {
+	if (!command) throw new Error("record needs a command");
+	const out = resolve(dir);
+	if (await exists(join(out, JOURNAL_FILE))) throw new Error(`${out}: ${JOURNAL_FILE} already exists (pick another directory)`);
+	const snapdir = join(out, "snapshots");
+	await mkdir(snapdir, { recursive: true });
+
+	const chunkStore = store ?? new ChunkStore();
+	const image = await distroImage(distro);
+	const vm = await createKernel({
+		cpus,
+		memoryMiB: memory,
+		...(kernel ? { kernel: resolve(kernel) } : {}),
+		...(image ? { distro: image } : {}),
+	});
+	const release = (await vm.exec("uname", ["-r"])).stdout.trim();
+	const kernelMeta = {
+		release,
+		source: kernel ? "file" : "bundled",
+		path: kernel ? resolve(kernel) : null,
+		sha256: kernel ? sha256(await readFile(resolve(kernel))) : null,
+	};
+
+	let setupResult = null;
+	if (setup) {
+		setupResult = await vm.exec("sh", ["-c", setup]);
+		if (setupResult.exitCode !== 0) {
+			await vm.stop();
+			throw new Error(`setup failed with exit ${setupResult.exitCode}: ${(setupResult.stderr || setupResult.stdout).trim()}`);
+		}
+	}
+
+	// The kernel must have run a task once before it can be parked for a
+	// snapshot; this also keeps the boot's own syscalls out of the trace.
+	await vm.exec("sh", ["-c", "true"]);
+	let reader;
+	try {
+		reader = attachTrace(vm);
+	} catch (error) {
+		await vm.stop();
+		throw new Error(`record needs the traced kernel: ${error?.message ?? error}`);
+	}
+
+	const warnings = [];
+	if (every > reader.ringSize) {
+		warnings.push(`--every ${every} is larger than the ${reader.ringSize}-record ring: a busy stretch can drop records`);
+	}
+
+	const events = [];
+	let total = 0;
+	const drain = () => {
+		const batch = reader.drain();
+		if (batch.length) {
+			events.push(...batch);
+			total += batch.length;
+		}
+	};
+
+	// A checkpoint is a snapshot (the machine is held for ~10 ms while it is
+	// copied) written to a raw file; turning that into a chunked artifact
+	// (hash, compress, store) happens after the run, because it is far slower
+	// than the interval between snapshots and would otherwise starve them.
+	const checkpoints = [];
+	let nextIndex = 0;
+	let lastEvents = 0;
+	let busy = false;
+	let stopping = false;
+	let limited = false;
+	let writes = Promise.resolve();
+	const failures = [];
+
+	const checkpoint = async () => {
+		let encoded;
+		let guestMs = 0;
+		await vm.snapshot({
+			dropCaches: false,
+			commit: (snapshot) => {
+				drain();
+				guestMs = Math.round(snapshot.monotonicMs);
+				encoded = encodeSnapshot(snapshot);
+			},
+			hold: () => "continue",
+		});
+		const index = nextIndex++;
+		const file = join(snapdir, `${String(index).padStart(3, "0")}.snap`);
+		checkpoints.push({ index, events: total, guestMs, raw: file, bytes: encoded.length });
+		writes = writes.then(() => writeFile(file, encoded)).catch((error) => failures.push(`writing checkpoint ${index}: ${error?.message ?? error}`));
+	};
+
+	const timer = setInterval(() => {
+		if (stopping) return;
+		drain();
+		if (busy || total - lastEvents < every) return;
+		if (nextIndex >= maxCheckpoints - 1) {
+			// One slot is kept for the state after the command.
+			if (!limited) {
+				limited = true;
+				warnings.push(`stopped at ${maxCheckpoints - 1} checkpoints (--max-checkpoints); the last one is the state after the command`);
+			}
+			return;
+		}
+		lastEvents = total;
+		busy = true;
+		void checkpoint()
+			.catch((error) => failures.push(`checkpoint: ${error?.message ?? error}`))
+			.finally(() => {
+				busy = false;
+			});
+	}, 5);
+
+	// Checkpoint 0 is the machine as the command finds it.
+	await checkpoint();
+	lastEvents = total;
+
+	let result = null;
+	let error = null;
+	try {
+		result = await vm.exec("sh", ["-c", command], { timeout: timeoutMs });
+	} catch (failure) {
+		error = failure?.message ?? String(failure);
+	}
+
+	stopping = true;
+	clearInterval(timer);
+	drain();
+	while (busy) await new Promise((done) => setTimeout(done, 2));
+	try {
+		await checkpoint(); // the state after the command
+	} catch (failure) {
+		failures.push(`final checkpoint: ${failure?.message ?? failure}`);
+	}
+	const dropped = reader.dropped;
+	if (dropped > 0) warnings.push(`${dropped} records were dropped: lower --every or grow the rings (kernel/kwtrace.h)`);
+	reader.close();
+
+	await writes;
+
+	// The run is over: store each raw snapshot as an artifact in the chunk
+	// store (identical chunks are shared between checkpoints by construction).
+	const stored = [];
+	for (const entry of checkpoints) {
+		const artifact = join(snapdir, `${String(entry.index).padStart(3, "0")}.armory`);
+		try {
+			const encoded = await readFile(entry.raw);
+			const header = await writeArtifact(artifact, {
+				snapshot: encoded,
+				store: chunkStore,
+				meta: {
+					kernel: kernelMeta,
+					distro,
+					cpus,
+					memory,
+					setup: setup ?? null,
+					note: `checkpoint ${entry.index}: ${entry.events} syscall records`,
+				},
+			});
+			stored.push({
+				index: entry.index,
+				events: entry.events,
+				guestMs: entry.guestMs,
+				artifact: relative(out, artifact),
+				bytes: entry.bytes,
+				chunks: header.snapshot.chunks?.length ?? 0,
+				sha256: header.snapshot.sha256,
+				artifactBytes: (await stat(artifact)).size,
+			});
+		} catch (error) {
+			failures.push(`checkpoint ${entry.index}: ${error?.message ?? error}`);
+		} finally {
+			await rm(entry.raw, { force: true }).catch(() => {});
+		}
+	}
+
+	const traceFile = join(out, "trace.jsonl");
+	const traceBytes = Buffer.from(events.map((event) => JSON.stringify(event)).join("\n") + (events.length ? "\n" : ""), "utf8");
+	await writeFile(traceFile, traceBytes);
+
+	const journal = {
+		format: JOURNAL_FORMAT,
+		created: new Date().toISOString(),
+		command,
+		setup: setup ?? null,
+		kernel: kernelMeta,
+		distro,
+		cpus,
+		memory,
+		every,
+		ring: { size: reader.ringSize, rings: reader.nrRings },
+		events: total,
+		dropped,
+		checkpoints: stored,
+		trace: { records: events.length, file: "trace.jsonl", bytes: traceBytes.length, sha256: sha256(traceBytes) },
+		result: result
+			? { exitCode: result.exitCode, signal: result.signal ?? null, stdout: result.stdout, stderr: result.stderr, durationMs: result.durationMs ?? null }
+			: null,
+		error,
+		failures,
+		warnings,
+	};
+	await writeFile(join(out, JOURNAL_FILE), JSON.stringify(journal, null, 2) + "\n");
+	await vm.stop();
+	return { dir: out, journal, store: { newBytes: chunkStore.newBytes, reused: chunkStore.reused, written: chunkStore.written } };
+}
+
+/** Read and validate a journal's header. */
+export async function readJournal(dir) {
+	const out = resolve(dir);
+	const journal = JSON.parse(await readFile(join(out, JOURNAL_FILE), "utf8"));
+	if (journal.format !== JOURNAL_FORMAT) throw new Error(`${out}: ${JOURNAL_FILE} is ${journal.format ?? "not a journal"}, want ${JOURNAL_FORMAT}`);
+	return { dir: out, journal };
+}
+
+/** The checkpoint at or before `at` records (the last one when `at` is undefined). */
+export function checkpointAt(journal, at) {
+	const list = journal.checkpoints;
+	if (!list?.length) return null;
+	if (at === undefined) return list[list.length - 1];
+	const wanted = Math.max(0, Number(at) || 0);
+	let found = list[0];
+	for (const entry of list) if (entry.events <= wanted) found = entry;
+	return found;
+}
+
+function kernelFor(journal, override) {
+	const path = override ?? journal.kernel?.path;
+	if (!path) return undefined; // the SDK's bundled kernel
+	return resolve(path);
+}
+
+/**
+ * Restore a checkpoint and run `command` in it (or none: just restore and
+ * report). The trace of the replayed command is returned when the kernel is the
+ * traced one.
+ */
+export async function rewind(dir, { at, command, kernel, store, timeoutMs = 300_000, trace = false } = {}) {
+	const { journal } = await readJournal(dir);
+	const entry = checkpointAt(journal, at);
+	if (!entry) throw new Error(`${dir}: the journal has no checkpoints`);
+	const chunkStore = store ?? new ChunkStore();
+	const { snapshot } = await readArtifact(join(resolve(dir), entry.artifact), { store: chunkStore });
+	const image = await distroImage(journal.distro);
+	const vm = await createKernel({
+		restore: decodeSnapshot(snapshot),
+		...(kernel ? { kernel: resolve(kernel) } : journal.kernel?.path ? { kernel: journal.kernel.path } : {}),
+		...(image ? { distro: image } : {}),
+	});
+
+	let reader = null;
+	if (trace || command) {
+		try {
+			reader = attachTrace(vm);
+		} catch (error) {
+			if (trace) {
+				await vm.stop();
+				throw new Error(`this journal's kernel has no trace: ${error?.message ?? error}`);
+			}
+		}
+	}
+	const events = [];
+	const drain = () => {
+		if (reader) events.push(...reader.drain());
+	};
+	const timer = reader ? setInterval(drain, 5) : null;
+	try {
+		if (!command) return { checkpoint: entry, journal, result: null, events: [], dropped: reader?.dropped ?? 0 };
+		const result = await vm.exec("sh", ["-c", command], { timeout: timeoutMs });
+		drain();
+		return { checkpoint: entry, journal, result, events, dropped: reader?.dropped ?? 0 };
+	} finally {
+		if (timer) clearInterval(timer);
+		if (reader) reader.close();
+		await vm.stop();
+	}
+}

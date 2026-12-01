@@ -46,6 +46,8 @@ node src/cli.mjs trace --kernel kernels/kwtrace.wasm -- 'cat /etc/passwd'
 | `demo` | snap + fire + a summary, with timings. |
 | `trace` | Boot the traced kernel, run `CMD`, and print every syscall it made, with the paths it named. |
 | `serve [ARTIFACT\|DIR]` | Put the rack in a browser tab: a local page that restores machines in Web Workers and caches snapshot chunks in OPFS. `--port`, `--host`, `--store`, `--kernel`. |
+| `record DIR -- CMD` | Run `CMD` on the traced kernel and write a journal: its syscall trace, plus a checkpoint snapshot every `--every` records, one before the command and one after it. `--max-checkpoints` (default 64) bounds how many are kept. |
+| `rewind DIR --at N -- CMD` | Restore the last checkpoint at or before record `N` and run `CMD` in that machine. `--list` prints the checkpoints, `--trace` the replay's syscalls. |
 
 `--store DIR` (or `$ARMORY_STORE`) picks the chunk store; `--kernel FILE` picks
 the kernel (`kernels/kwtrace.wasm`, or `$ARMORY_KERNEL`, for the tapped one).
@@ -80,6 +82,37 @@ The traced kernel is a build artifact, not a dependency: `kernel/` holds the
 patch, `kernel/README.md` how to build it, `kernel/pin.json` pins the unkernel
 commit and the kernel's sha256, and `.github/workflows/kernel.yml` builds it on a
 `kernel-*` tag.
+
+## Time travel
+
+`record` runs a command on the traced kernel and checkpoints the machine while
+the command runs: one snapshot before it, one every `--every` syscall records
+and one at the end. The syscall rings are drained inside each snapshot's commit,
+so a checkpoint and the record count it carries describe the same instant:
+
+```
+run/journal.json          command, kernel, checkpoints, trace stats
+run/trace.jsonl           every syscall record of the run
+run/snapshots/000.armory  the machine before the command
+run/snapshots/001.armory  ... every N records
+```
+
+```sh
+node src/cli.mjs record run --every 500 --kernel kernels/kwtrace.wasm -- \
+  'mkdir -p /tmp/w; i=0; while [ $i -lt 40 ]; do echo $i > /tmp/w/f; i=$((i+1)); done'
+node src/cli.mjs rewind run --at 1200 -- 'cat /tmp/w/f'    # the value at that point
+```
+
+A rewind restores the machine of that moment — files, processes, clock — and
+runs a new command in it; `--at 0` replays from the start. The checkpoints are
+ordinary artifacts in the chunk store, so pages the command did not touch are
+stored once, and the machine has no disks, so each checkpoint restores on its
+own.
+
+Snapshots are taken while the command runs: the kernel yields to the host every
+20 ms, and the host checkpoints when the interval has passed. The trace rings
+hold 8192 records per CPU; `--every` below that keeps a busy run from dropping
+records, and the journal reports what did drop.
 
 ## In a browser
 
@@ -119,8 +152,11 @@ v0. Known limits:
   in-artifact distro yet.
 - in a browser, a fired machine is a worker, and a worker does not expose the
   kernel's memory: the page can fire traced artifacts and show the trace they
-  carry, but it cannot record a new trace from a restored machine yet. That is
-  the next step (along with checkpoint/rewind on top of it).
+  carry, but it cannot record a new trace from a restored machine yet.
+- a replay is not deterministic in general: the clock and process ids are the
+  machine's, not the recording's. Making a replayed run diverge on purpose (a
+  syscall answering `EACCES`, say) needs the kernel-side enforcement hook, which
+  is the next step after the journal.
 - a traced artifact records from after boot: the boot's own syscalls are not in
   it.
 

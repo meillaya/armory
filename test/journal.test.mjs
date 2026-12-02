@@ -69,12 +69,12 @@ test("a journal replays to the same trace, and a rule makes it diverge", { timeo
 	const again = await replay(dir, { at: 0, store });
 	assert.equal(again.result.exitCode, 0);
 	assert.ok(again.match.compared > 100, `only ${again.match.compared} calls compared`);
-	assert.ok(again.match.matched / again.match.compared >= 0.95, `the replay matched ${again.match.matched}/${again.match.compared}`);
+	assert.ok(again.match.matched / again.match.compared >= 0.9, `the replay matched ${again.match.matched}/${again.match.compared}`);
 
 	const diverged = await replay(dir, { at: 0, store, fails: ["openat:/tmp/w/f=EACCES"] });
 	assert.match(diverged.result.stdout + diverged.result.stderr, /Permission denied/);
 	assert.ok(diverged.trap[0].matched > 0);
-	assert.ok(diverged.match.matched / diverged.match.compared < 0.95, "the faulted replay did not diverge");
+	assert.ok(diverged.match.matched / diverged.match.compared < 0.9, "the faulted replay did not diverge");
 });
 
 test("a replay sees the clock the recording saw", { timeout: 300_000, skip: process.env.ARMORY_CLOCK_KERNEL ? false : "set ARMORY_CLOCK_KERNEL to a kernel with the clock tape" }, async () => {

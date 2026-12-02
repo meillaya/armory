@@ -108,6 +108,17 @@ Monotonic calls are not served: the exec session's readings differ between a
 run and a replay, and would consume the tape. When the tape is spent, the calls
 run on the host clock again.
 
+## The Asyncify arena
+
+A host without JSPI (Wasmtime + Binaryen Asyncify) cannot park a Wasm stack; it
+saves the suspended stack into guest memory at every task switch. The kernel
+reserves that memory at boot, before the page allocator exists:
+`CONFIG_KW_ASYNCIFY` (default y) and `CONFIG_KW_ASYNCIFY_MIB` (32-64, default
+64) carve an arena of 256 KiB strides with a 4 KiB guard after each task out of
+memblock (`arch/wasm/kernel/asyncify.c`) and export `kw_asyncify_arena` and
+`kw_asyncify_bytes` for the host to read. Harmless on a JSPI host, which never
+reads it.
+
 ## ABI
 
 `struct kw_trace` starts with:

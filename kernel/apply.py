@@ -37,7 +37,9 @@ def edit(path, old, new, marker, what):
 print(f"applying armory's kernel changes to {tree}")
 shutil.copy(here / "kwtrace.h", tree / "arch/wasm/include/asm/kwtrace.h")
 shutil.copy(here / "kwtrace.c", tree / "arch/wasm/kernel/kwtrace.c")
-print("  kwtrace.{h,c}: copied")
+shutil.copy(here / "asyncify.h", tree / "arch/wasm/include/asm/asyncify.h")
+shutil.copy(here / "asyncify.c", tree / "arch/wasm/kernel/asyncify.c")
+print("  kwtrace.{h,c}, asyncify.{h,c}: copied")
 
 edit(
     tree / "arch/wasm/kernel/wasi.c",
@@ -163,6 +165,85 @@ edit(
     "link exports (clock)",
 )
 
+
+# The Asyncify arena: guest RAM the host saves task stacks into (asyncify.c).
+edit(
+    tree / "arch/wasm/Kconfig",
+    "config KW_PARK\n\tdef_bool y\n",
+    """config KW_PARK
+	def_bool y
+
+# Asyncify task stacks (arch/wasm/kernel/asyncify.c). A host without JSPI
+# (Wasmtime + Binaryen Asyncify) cannot park a Wasm stack; it saves the
+# suspended stack into guest memory at each task switch instead. This
+# reserves that memory before the page allocator exists.
+config KW_ASYNCIFY
+	bool "Asyncify task-stack arena (host without JSPI)"
+	default y
+	help
+	  Reserve a contiguous region of guest RAM for per-task Asyncify
+	  stack images and export its base and size (kw_asyncify_arena,
+	  kw_asyncify_bytes). The host lays the arena out in 256 KiB strides
+	  with a 4 KiB guard after each image. Harmless on a JSPI host, which
+	  never reads it.
+
+config KW_ASYNCIFY_MIB
+	int "Asyncify arena size (MiB)"
+	depends on KW_ASYNCIFY
+	range 32 64
+	default 64
+	help
+	  One image per task needs a 256 KiB stride and a 4 KiB guard, so
+	  64 MiB covers 252 concurrent tasks and 32 MiB covers 126. A kernel
+	  task's Wasm stack is 16 KiB; the saved image of the first task on
+	  the reference boot measured 5,324 bytes, and the deepest observed
+	  later task image 5,872 bytes (455 switches, boot to a shell).
+""",
+    "config KW_ASYNCIFY",
+    "Kconfig",
+)
+
+edit(
+    tree / "arch/wasm/kernel/setup.c",
+    "#include <asm/processor.h>\n",
+    "#include <asm/asyncify.h>\n#include <asm/processor.h>\n",
+    "#include <asm/asyncify.h>",
+    "setup.c include",
+)
+edit(
+    tree / "arch/wasm/kernel/setup.c",
+    """#ifdef CONFIG_BLK_DEV_INITRD
+	wasm_load_initrd();
+#endif
+""",
+    """#ifdef CONFIG_BLK_DEV_INITRD
+	wasm_load_initrd();
+#endif
+
+	/*
+	 * The Asyncify arena is taken from memblock now, before paging_init()
+	 * builds the free lists: nothing else can ever allocate it.
+	 */
+	kw_asyncify_arena_setup();
+""",
+    "kw_asyncify_arena_setup();",
+    "setup.c arena call",
+)
+edit(
+    tree / "arch/wasm/kernel/Makefile",
+    "obj-$(CONFIG_KW_PARK) += park.o\n",
+    "obj-$(CONFIG_KW_PARK) += park.o\nobj-$(CONFIG_KW_ASYNCIFY) += asyncify.o\n",
+    "asyncify.o",
+    "kernel Makefile",
+)
+edit(
+    tree / "arch/wasm/Makefile",
+    "LDFLAGS_vmlinux += --export=_end --export=kw_prof --export=kw_trace --export=kw_clock --export=kw_trap\n",
+    "LDFLAGS_vmlinux += --export=_end --export=kw_prof --export=kw_trace --export=kw_clock --export=kw_trap\n"
+    "LDFLAGS_vmlinux += --export-if-defined=kw_asyncify_arena --export-if-defined=kw_asyncify_bytes\n",
+    "kw_asyncify_arena",
+    "asyncify exports",
+)
 
 # CONFIG_SMP: the generic header's prototype of arch_exit_to_user_mode_schedule
 # expands through the arch's macro after the arch header declared the function

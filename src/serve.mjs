@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { fetchDistro } from "unkernel";
 
 import { readArtifact, readHeader, readTrace, snapshotChunks, snapshotFacts } from "./artifact.mjs";
+import { JOURNAL_FILE, readJournal } from "./journal.mjs";
 import { ChunkStore, defaultStore, sha256 } from "./store.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -159,6 +160,92 @@ async function scan(target) {
 	return artifacts;
 }
 
+const pathExists = async (path) => {
+	try {
+		return await stat(path);
+	} catch {
+		return null;
+	}
+};
+
+/** An id for one directory, made unique among `ids` in scan order. */
+function uniqueId(name, ids) {
+	let id = name;
+	for (let n = 2; ids.has(id); n++) id = `${name}-${n}`;
+	ids.add(id);
+	return id;
+}
+
+/**
+ * The journals under the served directory: the directory itself when it is a
+ * journal, and the journals one level below it. A journal is a directory with
+ * journal.json in it. Ids come from the directory name, sanitized the same way
+ * artifact ids are, so no request can name a path.
+ */
+async function journalDirs(dir) {
+	const dirs = [];
+	if ((await pathExists(join(dir, JOURNAL_FILE)))?.isFile()) dirs.push(dir);
+	try {
+		for (const name of (await readdir(dir)).sort()) {
+			const candidate = join(dir, name);
+			if (!(await pathExists(candidate))?.isDirectory()) continue;
+			if ((await pathExists(join(candidate, JOURNAL_FILE)))?.isFile()) dirs.push(candidate);
+		}
+	} catch {
+		// an unreadable target still lists itself, when it is a journal
+	}
+	const ids = new Set();
+	return dirs.map((journalDir) => ({ id: uniqueId(safeId(basename(journalDir)), ids), dir: journalDir }));
+}
+
+/**
+ * One journal, as the API returns it: the header's own metadata, no snapshot
+ * read. Throws when the journal is unreadable or not armory/journal/1.
+ */
+async function journalEntry({ id, dir }) {
+	const { journal } = await readJournal(dir);
+	return {
+		id,
+		name: basename(dir),
+		path: dir,
+		format: journal.format,
+		created: journal.created ?? null,
+		command: journal.command ?? null,
+		kernel: { release: journal.kernel?.release ?? null, source: journal.kernel?.source ?? null },
+		distro: journal.distro ?? "none",
+		cpus: journal.cpus ?? null,
+		memory: journal.memory ?? null,
+		events: journal.events ?? 0,
+		dropped: journal.dropped ?? 0,
+		checkpoints: (journal.checkpoints ?? []).map((checkpoint) => ({
+			index: checkpoint.index,
+			events: checkpoint.events,
+			guestMs: checkpoint.guestMs ?? 0,
+			artifact: checkpoint.artifact ?? null,
+			bytes: checkpoint.bytes ?? 0,
+		})),
+		trace: {
+			records: journal.trace?.records ?? 0,
+			bytes: journal.trace?.bytes ?? 0,
+			sha256: journal.trace?.sha256 ?? null,
+		},
+		result: journal.result ? { exitCode: journal.result.exitCode ?? null } : null,
+	};
+}
+
+/** Every readable journal under `dir`; a broken or half-written one is skipped. */
+async function journals(dir) {
+	const list = [];
+	for (const found of await journalDirs(dir)) {
+		try {
+			list.push(await journalEntry(found));
+		} catch {
+			// not armory's, or being written right now: the page shows the rest
+		}
+	}
+	return list;
+}
+
 /**
  * Start the server. `port: 0` picks a free one; the chosen URL is returned.
  * Returns { url, port, server, close }.
@@ -262,6 +349,76 @@ export async function serve({ target, port = 8080, host = "127.0.0.1", store, ke
 					store: chunkStore.dir,
 					artifacts,
 				});
+			}
+
+			if (path === "/api/journals") {
+				return json(res, 200, { journals: await journals(rootDir) });
+			}
+
+			const journalTraceRoute = /^\/api\/journals\/([A-Za-z0-9._-]+)\/trace$/.exec(path);
+			if (journalTraceRoute) {
+				const found = (await journalDirs(rootDir)).find((journal) => journal.id === journalTraceRoute[1]);
+				if (!found) return json(res, 404, { error: `no journal ${journalTraceRoute[1]}` });
+				let limit = 2000;
+				const wanted = url.searchParams.get("limit");
+				if (wanted !== null) {
+					if (!/^\d+$/.test(wanted)) return json(res, 400, { error: `bad limit ${wanted}` });
+					limit = Math.min(Number(wanted), 100_000);
+				}
+				let records;
+				let total;
+				try {
+					const { journal } = await readJournal(found.dir);
+					if (!journal.trace) return json(res, 404, { error: `${found.id} has no trace` });
+					// The header names the trace file; it must stay inside the journal.
+					const file = resolve(found.dir, journal.trace.file ?? "trace.jsonl");
+					if (!file.startsWith(found.dir + sep)) return json(res, 404, { error: `${found.id} has no trace` });
+					const lines = (await readFile(file, "utf8")).split("\n").filter(Boolean);
+					total = lines.length;
+					records = lines.slice(0, limit).map((line) => JSON.parse(line));
+				} catch (error) {
+					return json(res, 500, { error: error?.message ?? String(error) });
+				}
+				return json(res, 200, { records, total });
+			}
+
+			const journalSnapshotRoute = /^\/api\/journals\/([A-Za-z0-9._-]+)\/checkpoints\/(\d+)\/snapshot$/.exec(path);
+			if (journalSnapshotRoute) {
+				const [, id, index] = journalSnapshotRoute;
+				const found = (await journalDirs(rootDir)).find((journal) => journal.id === id);
+				if (!found) return json(res, 404, { error: `no journal ${id}` });
+				let header;
+				let snapshot;
+				try {
+					const { journal } = await readJournal(found.dir);
+					const checkpoint = (journal.checkpoints ?? []).find((entry) => entry.index === Number(index));
+					if (!checkpoint) return json(res, 404, { error: `${id} has no checkpoint ${index}` });
+					const artifact = resolve(found.dir, checkpoint.artifact ?? "");
+					if (!artifact.startsWith(found.dir + sep)) return json(res, 404, { error: `${id} has no checkpoint ${index}` });
+					({ header, snapshot } = await readArtifact(artifact, { store: chunkStore }));
+				} catch (error) {
+					return json(res, 500, { error: error?.message ?? String(error) });
+				}
+				res.writeHead(200, {
+					...ISOLATED,
+					"content-type": "application/octet-stream",
+					"content-length": snapshot.length,
+					"cache-control": IMMUTABLE,
+					"x-armory-sha256": header.snapshot?.sha256 ?? header.sha256 ?? "",
+				});
+				res.end(snapshot);
+				return;
+			}
+
+			const journalRoute = /^\/api\/journals\/([A-Za-z0-9._-]+)$/.exec(path);
+			if (journalRoute) {
+				const found = (await journalDirs(rootDir)).find((journal) => journal.id === journalRoute[1]);
+				if (!found) return json(res, 404, { error: `no journal ${journalRoute[1]}` });
+				try {
+					return json(res, 200, await journalEntry(found));
+				} catch (error) {
+					return json(res, 500, { error: error?.message ?? String(error) });
+				}
 			}
 
 			const artifactRoute = /^\/api\/artifacts\/([A-Za-z0-9._-]+)\/(snapshot|trace)$/.exec(path);

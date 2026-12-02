@@ -88,7 +88,9 @@ jobs:
         run: |
           mkdir -p "$XDG_CACHE_HOME"
           npm ci
-          timeout 900 node --test test/*.test.mjs
+          # One test at a time: several of these boot a VM, and on a two-core
+          # runner their traces interleave and the replay comparison flips.
+          timeout 900 node --test --test-concurrency=1 test/*.test.mjs
 
       - uses: actions/upload-artifact@v4
         with:

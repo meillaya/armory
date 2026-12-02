@@ -216,10 +216,10 @@ v0. Known limits:
 - in a browser, a fired machine is a worker, and a worker does not expose the
   kernel's memory: the page can fire traced artifacts and show the trace they
   carry, but it cannot record a new trace from a restored machine yet.
-- a replay is deterministic in the command's own syscalls (761/761 on a test
-  loop), but the clock and process ids are the machine's, not the recording's,
-  so a program that reads the wall clock or its pid diverges; external input
-  (stdin, the network) is not recorded yet.
+- a replay reproduces the command's own syscalls closely but not always
+  exactly: 761/761 on a test loop, 743/761 under load, a few timing-related
+  calls shifting the order. The clock and process ids are the machine's, not
+  the recording's, and external input (stdin, the network) is not recorded yet.
 - the gate denies a syscall or redirects the path it names; it does not rewrite
   other arguments, and it cannot change a successful result yet (a shorter read,
   a different timestamp). Rules are exact (syscall number, exact path, a count);

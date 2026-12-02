@@ -83,6 +83,7 @@ jobs:
       - name: test with the kernel this release ships
         env:
           ARMORY_KERNEL: ${{ github.workspace }}/kwtrace.wasm
+          ARMORY_CLOCK_KERNEL: ${{ github.workspace }}/kwtrace.wasm
           XDG_CACHE_HOME: ${{ github.workspace }}/.cache
         run: |
           mkdir -p "$XDG_CACHE_HOME"

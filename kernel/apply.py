@@ -40,6 +40,30 @@ shutil.copy(here / "kwtrace.c", tree / "arch/wasm/kernel/kwtrace.c")
 print("  kwtrace.{h,c}: copied")
 
 edit(
+    tree / "arch/wasm/kernel/wasi.c",
+    "#include <asm/wasi.h>\n",
+    "#include <asm/wasi.h>\n#include <asm/kwtrace.h>\n",
+    "kwtrace.h in wasi.c",
+    "wasi.c include",
+)
+
+edit(
+    tree / "arch/wasm/kernel/wasi.c",
+    """u64 notrace wasm_cpu_clock_get_monotonic(void)
+{
+	return wasi_clock(WASI_CLOCK_MONOTONIC);
+}""",
+    """u64 notrace wasm_cpu_clock_get_monotonic(void)
+{
+	if (READ_ONCE(kw_clock.mode))
+		return READ_ONCE(kw_clock.mono_ns);
+	return wasi_clock(WASI_CLOCK_MONOTONIC);
+}""",
+    "kw_clock.mode",
+    "wasi.c monotonic clock",
+)
+
+edit(
     traps,
     "#include <asm/kwprof.h>\n",
     "#include <asm/kwprof.h>\n#include <asm/kwtrace.h>\n",
@@ -125,18 +149,20 @@ edit(
 edit(
     tree / "arch/wasm/Makefile",
     "LDFLAGS_vmlinux += --export=_end --export=kw_prof\n",
-    "LDFLAGS_vmlinux += --export=_end --export=kw_prof --export=kw_trace\n",
-    "--export=kw_trace",
+    "LDFLAGS_vmlinux += --export=_end --export=kw_prof --export=kw_trace --export=kw_clock --export=kw_trap\n",
+    "--export=kw_trap",
     "link exports",
 )
 
+# a tree patched before the clock: add it to the line that is already there
 edit(
     tree / "arch/wasm/Makefile",
-    "LDFLAGS_vmlinux += --export=_end --export=kw_prof --export=kw_trace\n",
     "LDFLAGS_vmlinux += --export=_end --export=kw_prof --export=kw_trace --export=kw_trap\n",
-    "--export=kw_trap",
-    "link exports (trap)",
+    "LDFLAGS_vmlinux += --export=_end --export=kw_prof --export=kw_trace --export=kw_clock --export=kw_trap\n",
+    "--export=kw_clock",
+    "link exports (clock)",
 )
+
 
 # CONFIG_SMP: the generic header's prototype of arch_exit_to_user_mode_schedule
 # expands through the arch's macro after the arch header declared the function

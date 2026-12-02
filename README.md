@@ -132,6 +132,11 @@ The comparison counts the command's own syscalls in order and ignores the exec
 session's (`kwtty`) and the shell's launcher events, which belong to the host
 rather than the program.
 
+The other half of exact replay is time: the kernel has a clock knob
+(`kw_clock`) that lets the host drive the guest's monotonic clock from the
+recording, so a replayed command sees the time it saw when it ran. Wiring it
+into the journal's checkpoints is the next step.
+
 A rewind can also make the replay take the other branch. `--fail` writes a rule
 the kernel checks on the syscall path: a matching call does not run, and returns
 the error instead. So a command that succeeded in the recording can fail on

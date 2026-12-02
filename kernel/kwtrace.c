@@ -29,6 +29,10 @@ struct kw_trap kw_trap = {
 	.version = KW_TRAP_VERSION,
 };
 
+struct kw_clock kw_clock = {
+	.version = KW_CLOCK_VERSION,
+};
+
 struct kw_trace kw_trace = {
 	.version = KW_TRACE_VERSION,
 	.only_nr = -1,

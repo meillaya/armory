@@ -101,10 +101,25 @@ struct kw_trap {
 	struct kw_trap_rule rules[KW_TRAP_RULES];
 };
 
+/*
+ * The host's clock: when `mode` is set the kernel's monotonic clock reads
+ * `mono_ns` instead of the wasi clock, so a replay can drive the guest's time
+ * from the recording's trace. The realtime clock keeps its boot offset (it is
+ * only read at boot and the offset is in the snapshot).
+ */
+#define KW_CLOCK_VERSION	1
+
+struct kw_clock {
+	u32 version;
+	u32 mode;		/* 0: the host (wasi) clock; 1: mono_ns */
+	u64 mono_ns;		/* the monotonic reading while mode is 1 */
+};
+
 struct pt_regs;
 
 extern struct kw_trace kw_trace;
 extern struct kw_trap kw_trap;
+extern struct kw_clock kw_clock;
 
 /*
  * True when a rule denied this call (x0 is set to -errno then, and it must not

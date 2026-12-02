@@ -88,6 +88,16 @@ It is checked in `do_syscall()` after the tracer and seccomp hooks, so a call
 they skipped is not gated twice. The host writes the rules with `on` clear and
 turns it on last, so a running guest never sees a half-written rule.
 
+## The clock
+
+`struct kw_clock` (exported as `kw_clock`, written by `src/clock.mjs`) lets the
+host drive the guest's monotonic clock: with `mode` set, the arch's monotonic
+reader (`arch/wasm/kernel/wasi.c`) returns `mono_ns` instead of the wasi clock.
+The realtime clock keeps its boot offset — it is read once at boot and that
+offset is in the snapshot — so moving the monotonic clock moves `date` with it.
+A replay writes the values from the recorded trace, so the guest sees the time
+it saw when it ran.
+
 ## ABI
 
 `struct kw_trace` starts with:

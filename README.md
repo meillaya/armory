@@ -40,7 +40,8 @@ node src/cli.mjs trace --kernel kernels/kwtrace.wasm -- 'cat /etc/passwd'
 
 | Command | What it does |
 |---|---|
-| `snap` | Boot one machine, run `--setup`, freeze it into an artifact. `--trace` records its syscalls too; `--fail`/`--redirect` bake a policy into it; `--inline` keeps one self-contained file; `--base` writes a delta against an earlier artifact; `--memory MiB` sets the guest's memory (the size every restore will use). |
+| `snap` | Boot one machine, run `--setup`, freeze it into an artifact. `--trace` records its syscalls too; `--fail`/`--redirect`/`--policy` bake rules into it; `--inline` keeps one self-contained file; `--base` writes a delta against an earlier artifact; `--memory MiB` sets the guest's memory (the size every restore will use). |
+| `policy DIR` | Derive the syscalls and paths a recorded run used, as allow rules (`--out FILE` writes them). |
 | `fire FILE -n N -- CMD` | Restore N independent machines from `FILE` and run `CMD` in each, spread over `--workers N` worker threads (default: one per machine). Each machine sees its index as `$ARMORY_MACHINE`. `--json` for machine output. |
 | `show FILE` | Print the artifact header. `--trace` adds the syscall timeline summary; `--json` dumps everything. |
 | `demo` | snap + fire + a summary, with timings. |
@@ -170,7 +171,15 @@ node src/cli.mjs trace --kernel kernels/kwtrace.wasm \
 
 `--fail` and `--redirect` also work on `snap`: the rules are written into the
 frozen machine before the snapshot, and the gate lives in the guest's memory,
-so every restore enforces it — no host, no worker, no daemon. Fire the artifact
+so every restore enforces it — no host, no worker, no daemon.
+
+A policy instead lists what the machine *may* do: `armory policy run/ --out
+policy.txt` derives the syscalls and paths a recorded run used, and
+`snap --policy policy.txt` bakes them as allow rules with `deny_unlisted`, so
+any syscall not in the policy answers `EPERM`. A policy must include every
+syscall the machine's own session needs (the exec server, init's wakeups); a
+policy missing one wedges the machine rather than failing loudly, so try it
+with `trace --policy` before baking it. Fire the artifact
 from Node or from the browser page and the policy is already there:
 
 ```sh

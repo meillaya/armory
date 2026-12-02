@@ -43,6 +43,7 @@ export async function snap({
 	base = null,
 	store,
 	rules = [],
+	denyUnlisted = false,
 }) {
 	const chunkStore = store ?? new ChunkStore();
 	const bootStart = now();
@@ -84,7 +85,7 @@ export async function snap({
 		// a host or a worker to set it up again.
 		if (rules.length) {
 			try {
-				attachTrap(vm, rules);
+				attachTrap(vm, rules, { denyUnlisted });
 			} catch (error) {
 				throw new Error(`a policy needs the traced kernel: ${error?.message ?? error}`);
 			}

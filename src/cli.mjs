@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // armory: a rack of ready-to-fire Linux machines.
 import { parseArgs } from "node:util";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { artifactSize } from "./artifact.mjs";
 import { readJournal, record, replay, rewind } from "./journal.mjs";
+import { derivePolicy, formatRule, parsePolicy, policyRules } from "./policy.mjs";
 import { fire, show, snap } from "./rack.mjs";
 import { ChunkStore } from "./store.mjs";
 import { serve } from "./serve.mjs";
@@ -18,14 +19,15 @@ const HELP = `armory — a rack of ready-to-fire Linux machines
 Usage:
   armory snap [--out FILE] [--distro none|alpine|debian] [--setup CMD]
               [--cpus N] [--memory MiB] [--note TEXT] [--trace] [--kernel FILE]
-              [--fail RULE] [--redirect RULE]
+              [--fail RULE] [--redirect RULE] [--policy FILE]
               [--inline | --base FILE] [--store DIR]
   armory fire FILE [-n COUNT] [--workers N] [--kernel FILE] [--store DIR]
                    [--json] -- COMMAND
   armory show FILE [--json] [--trace] [--store DIR]
   armory demo [-n COUNT]
   armory trace [--kernel FILE] [--cpus N] [--only-nr N] [--max N] [--fail RULE]
-               [--redirect RULE] [--json] -- COMMAND
+               [--redirect RULE] [--policy FILE] [--json] -- COMMAND
+  armory policy DIR [--out FILE] [--json]
   armory serve [ARTIFACT|DIR] [--port N] [--host HOST] [--store DIR] [--kernel FILE]
   armory record DIR [--every N] [--max-checkpoints N] [--memory MiB] [--cpus N]
                     [--setup CMD] [--kernel FILE] [--distro NAME] [--store DIR] -- COMMAND
@@ -59,6 +61,11 @@ command in that machine — the files, processes and clock of that moment.
 
 snap --fail/--redirect writes the rule into the frozen machine, so every fire
 of that artifact enforces it (it needs --kernel kernels/kwtrace.wasm).
+
+policy derives the syscalls and paths a recorded run used and writes them as
+allow rules. snap --policy FILE bakes that allowlist into the artifact: every
+restore denies a syscall no rule allows (EPERM). trace --policy FILE runs a
+command under the allowlist.
 
 replay re-runs the command a journal recorded, from a checkpoint (the start by
 default), and compares the syscalls it makes with the recorded ones: how many
@@ -100,7 +107,8 @@ function printPolicy(policy) {
 }
 
 async function cmdSnap(values) {
-  const rules = [...(values.fail ?? []), ...(values.redirect ?? [])].map((rule) => parseRule(rule));
+  const explicit = [...(values.fail ?? []), ...(values.redirect ?? [])].map((rule) => parseRule(rule));
+  const policy = values.policy ? parsePolicy(await readFile(values.policy, "utf8")) : null;
   const result = await snap({
     out: values.out,
     distro: values.distro,
@@ -113,7 +121,8 @@ async function cmdSnap(values) {
     inline: values.inline,
     base: values.base,
     store: values.store ? new ChunkStore(values.store) : undefined,
-    rules,
+    rules: [...explicit, ...(policy ?? [])],
+    denyUnlisted: !!policy,
   });
   const header = result.header;
   const size = await artifactSize(result.out);
@@ -214,12 +223,14 @@ async function cmdTrace(values, positionals) {
   const kernel = values.kernel ?? process.env.ARMORY_KERNEL ?? "kernels/kwtrace.wasm";
   const onlyNr = values["only-nr"] === undefined ? -1 : Number(values["only-nr"]);
   const max = Number(values.max);
+  const policy = values.policy ? parsePolicy(await readFile(values.policy, "utf8")) : null;
   const { result, events, elapsedMs, dropped, trap } = await traceCommand(kernel, command, {
     memoryMiB: Number(values.memory),
     cpus: Number(values.cpus),
     onlyNr,
     fails: values.fail ?? [],
     redirects: values.redirect ?? [],
+    policy,
   });
 
   // Pair each enter with its exit so a row can show the return value.
@@ -352,6 +363,29 @@ function printTrapped(trap) {
 	}
 }
 
+async function cmdPolicy(values, positionals) {
+	const [dir] = positionals;
+	if (!dir) throw new Error("policy needs a journal: armory policy DIR [--out FILE]");
+	const { journal } = await readJournal(dir);
+	if (!journal.trace) throw new Error(`${dir}: the journal has no trace to derive a policy from`);
+	const events = (await readFile(join(dir, journal.trace.file), "utf8"))
+		.split("\n")
+		.filter(Boolean)
+		.map((line) => JSON.parse(line));
+	const policy = derivePolicy(events);
+	const rules = policyRules(policy);
+	if (values.out) await writeFile(values.out, rules.map(formatRule).join("\n") + "\n");
+	if (values.json) {
+		console.log(JSON.stringify({ policy, rules: rules.map(formatRule) }, null, 2));
+		return 0;
+	}
+	console.log(`policy ${dir}: ${policy.calls} calls, ${policy.syscalls.length} syscalls, ${rules.length} allow rules`);
+	for (const syscall of policy.syscalls.slice(0, 20)) console.log(`  ${syscall.name.padEnd(18)} ${syscall.count}`);
+	if (policy.syscalls.length > 20) console.log(`  ... ${policy.syscalls.length - 20} more`);
+	if (values.out) console.log(`  written   ${values.out} (${rules.length} rules)`);
+	return 0;
+}
+
 async function cmdReplay(values, positionals) {
 	const [dir] = positionals;
 	if (!dir) throw new Error("replay needs a journal: armory replay DIR [--at N]");
@@ -479,6 +513,7 @@ async function main() {
       redirect: { type: "string", multiple: true },
       "no-compare": { type: "boolean", default: false },
       "exact-time": { type: "boolean", default: false },
+      policy: { type: "string" },
       at: { type: "string" },
       list: { type: "boolean", default: false },
       timeout: { type: "string", default: "600000" },
@@ -520,6 +555,8 @@ async function main() {
       return await cmdRewind(values, rest);
     case "replay":
       return await cmdReplay(values, rest);
+    case "policy":
+      return await cmdPolicy(values, rest);
     case "demo":
       return await cmdDemo(values);
     default:

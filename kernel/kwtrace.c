@@ -190,7 +190,14 @@ bool kw_trap_syscall(struct pt_regs *regs, long nr)
 			kw_trap_mark_rewritten(nr);
 			return false;
 		}
+		/* err 0 with no target is an allow rule: the call runs. */
+		if (rule->err <= 0)
+			return false;
 		regs->user.x[0] = -(long)rule->err;
+		return true;
+	}
+	if (READ_ONCE(kw_trap.deny_unlisted)) {
+		regs->user.x[0] = -EPERM;
 		return true;
 	}
 	return false;

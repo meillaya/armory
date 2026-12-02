@@ -121,3 +121,20 @@ test("a policy baked into the snapshot is enforced by every fired machine", { ti
 		assert.match(run.stdout, /rc=1/);
 	}
 });
+
+test("an allowlist denies a syscall no rule allows", { timeout: 120_000, skip }, async () => {
+	const vm = await createKernel({ kernel, memoryMiB: 256 });
+	try {
+		attachTrap(vm, [], { denyUnlisted: true });
+		let denied = false;
+		try {
+			const result = await vm.exec("sh", ["-c", "echo hi"], { timeout: 5000 });
+			denied = result.exitCode !== 0;
+		} catch {
+			denied = true;
+		}
+		assert.ok(denied, "execve ran under an empty allowlist");
+	} finally {
+		await vm.stop();
+	}
+});

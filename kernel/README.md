@@ -78,6 +78,9 @@ call), and then one of:
 
 - `err` > 0: the call does not run; the return value is `-err`, and the trace
   record has `KW_TRACE_REC_RAN` clear.
+- `err` 0 with no `to`: an allow rule — the call runs. With `deny_unlisted`
+  set, a call no rule allows answers `-EPERM` and does not run, which is the
+  allowlist mode a policy uses.
 - `to`: the call runs, but the path argument is rewritten in place first. The
   replacement must fit the original string's bytes (the buffer is at least
   that long) or the call answers `ENAMETOOLONG`; a read-only argument answers

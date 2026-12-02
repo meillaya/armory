@@ -696,15 +696,29 @@ function compareTrace(recorded, events) {
 	const shape = (event) => `${event.nr}:${event.name ?? ""}:${event.comm}`;
 	const before = recorded.filter(keep);
 	const after = events.filter(keep);
-	let compared = 0;
-	let matched = 0;
-	const diverged = [];
-	for (let i = 0; i < Math.min(before.length, after.length); i++) {
-		compared++;
-		if (shape(before[i]) === shape(after[i])) matched++;
-		else if (diverged.length < 10) diverged.push({ at: i, expected: shape(before[i]), got: shape(after[i]) });
+
+	// The replay's reader attaches a moment after the restore, so its trace can
+	// start a few calls earlier or later than the checkpoint's. Compare at the
+	// best small shift and report it, as `armory replay` does.
+	let best = { offset: 0, compared: 0, matched: 0 };
+	for (let offset = -16; offset <= 16; offset++) {
+		let compared = 0;
+		let matched = 0;
+		for (let i = 0; i < before.length; i++) {
+			const j = i + offset;
+			if (j < 0 || j >= after.length) continue;
+			compared++;
+			if (shape(before[i]) === shape(after[j])) matched++;
+		}
+		if (compared && matched > best.matched) best = { offset, compared, matched };
 	}
-	return { compared, matched, recorded: before.length, replayed: after.length, diverged };
+	const diverged = [];
+	for (let i = 0; i < before.length && diverged.length < 10; i++) {
+		const j = i + best.offset;
+		if (j < 0 || j >= after.length) continue;
+		if (shape(before[i]) !== shape(after[j])) diverged.push({ at: i, expected: shape(before[i]), got: shape(after[j]) });
+	}
+	return { compared: best.compared, matched: best.matched, offset: best.offset, recorded: before.length, replayed: after.length, diverged };
 }
 
 async function replayCheckpoint() {

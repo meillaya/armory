@@ -6,13 +6,24 @@
 		<meta name="color-scheme" content="dark" />
 		<title>armory — tracks</title>
 		<link rel="stylesheet" href="/assets/style.css" />
+		<link rel="stylesheet" href="/assets/journal.css" />
 	</head>
 	<body>
 		<div class="topwrap">
 			<header class="top">
 				<span class="mark" aria-hidden="true"></span>
 				<span class="word">armory</span>
-				<div id="artifacts" class="artifacts"></div>
+				<div class="nav-group">
+					<span class="group">artifacts</span>
+					<div id="artifacts" class="artifacts"></div>
+				</div>
+				<span class="sep" aria-hidden="true"></span>
+				<div class="nav-group">
+					<span class="group">journals</span>
+					<div id="journals" class="artifacts"></div>
+					<span class="group-empty" id="journals-empty" hidden>none</span>
+					<span class="group-hint" id="journals-hint" hidden>armory record DIR -- command</span>
+				</div>
 				<div class="top-right">
 					<div class="chips" id="chips"></div>
 					<button id="refresh" class="refresh" title="rescan the server">refresh</button>
@@ -31,8 +42,11 @@
 					<div class="chips" id="detail-chips"></div>
 					<dl class="facts" id="detail-facts"></dl>
 				</div>
+				<div class="policy" id="policy" hidden></div>
 			</article>
 			<div class="controls" id="controls" hidden>
+				<button id="back" class="back" hidden>← checkpoints</button>
+				<span class="from" id="checkpoint" hidden></span>
 				<label class="cmd">
 					<span class="lbl">command</span>
 					<span class="inp">
@@ -50,6 +64,7 @@
 				</label>
 				<div class="actions">
 					<button id="fire" class="primary">fire</button>
+					<button id="replay" class="ghost" hidden>replay</button>
 					<button id="stop" class="ghost" disabled>stop</button>
 				</div>
 			</div>
@@ -79,6 +94,13 @@
 			</div>
 		</main>
 
+		<section class="replay" id="replay-pane" hidden>
+			<div class="replay-row">
+				<span class="gutter">replay</span>
+				<div class="replay-lane" id="replay-lane"></div>
+			</div>
+		</section>
+
 		<section class="trace-pane">
 			<details id="trace" class="trace" open hidden>
 				<summary>
@@ -89,6 +111,7 @@
 					<div class="mix">
 						<h2>syscall mix</h2>
 						<div class="bars" id="trace-bars"></div>
+						<div class="procs" id="procs"></div>
 					</div>
 					<div class="calls">
 						<div class="calls-head">

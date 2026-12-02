@@ -7,6 +7,7 @@
 // time overlap instead of sharing this thread.
 import { checkSupport, createKernel, decodeSnapshot } from "/sdk/web.mjs";
 import { SYSCALLS } from "/lib/syscalls.mjs";
+import { attachTrace } from "/lib/trace.mjs";
 
 const $ = (id) => document.getElementById(id);
 const syscallName = (nr) => SYSCALLS[nr] ?? `syscall${nr}`;
@@ -21,7 +22,27 @@ const state = {
 	firing: false,
 	busy: false,
 	timeline: { start: 0, wall: 0, axis: 100, totals: [] },
+	// journals
+	journals: [],
+	journal: null,
+	checkpoint: null,
+	journalTraces: new Map(), // id -> { records, total }
+	checkpointSnapshots: new Map(), // `${id}:${index}` -> Uint8Array
+	replays: new Map(), // `${id}:${index}` -> { match, result, ms }
+	replay: null, // { running, token, vm }
+	run: false, // the journal's run view (machine tracks) is showing
+	gated: false,
 };
+
+const NUM = (n) => Number(n ?? 0).toLocaleString("en-US");
+const guestLabel = (ms) => `${(ms / 1000).toFixed(2)} s`;
+
+// The errno names the kernel policy rules carry (mirrors src/trap.mjs).
+const ERRNO = {
+	1: "EPERM", 2: "ENOENT", 5: "EIO", 8: "ENOEXEC", 9: "EBADF", 13: "EACCES",
+	17: "EEXIST", 20: "ENOTDIR", 21: "EISDIR", 22: "EINVAL", 28: "ENOSPC", 30: "EROFS", 38: "ENOSYS",
+};
+const errnoName = (nr) => ERRNO[nr] ?? String(nr);
 
 const memoryMiB = (info) =>
 	info.header.memory ?? (info.facts?.memoryBytes ? Math.round(info.facts.memoryBytes / (1024 * 1024)) : null);
@@ -148,19 +169,32 @@ async function refresh() {
 	if (state.busy) return;
 	state.busy = true;
 	try {
-		const response = await fetch("/api/artifacts");
-		const data = await response.json();
-		if (!response.ok) throw new Error(data.error ?? `HTTP ${response.status}`);
+		const [artifactsResponse, journalsResponse] = await Promise.all([
+			fetch("/api/artifacts"),
+			fetch("/api/journals").catch(() => null),
+		]);
+		const data = await artifactsResponse.json();
+		if (!artifactsResponse.ok) throw new Error(data.error ?? `HTTP ${artifactsResponse.status}`);
 		state.artifacts = data.artifacts;
 		state.server = data;
+		if (journalsResponse?.ok) {
+			const journalsData = await journalsResponse.json();
+			state.journals = journalsData.journals ?? [];
+		} else {
+			state.journals = [];
+		}
 		renderArtifacts();
+		renderJournals();
+		const keepJournal = state.journal && state.journals.find((journal) => journal.id === state.journal.id);
 		const keep = state.info && data.artifacts.find((artifact) => artifact.id === state.info.id);
-		if (keep) await select(keep.id, { silent: true });
+		if (keepJournal) await selectJournal(keepJournal.id, { silent: true });
+		else if (keep) await select(keep.id, { silent: true });
 		else if (data.artifacts.length) await select(data.artifacts[0].id, { silent: true });
 		else clearSelection();
 		const chunks = await state.cache.stats();
 		setStatus(
-			`${data.artifacts.length} artifact${data.artifacts.length === 1 ? "" : "s"} in ${data.target}` +
+			`${data.artifacts.length} artifact${data.artifacts.length === 1 ? "" : "s"}` +
+				` · ${state.journals.length} journal${state.journals.length === 1 ? "" : "s"} in ${data.target}` +
 				` · store ${data.store}` +
 				` · ${chunks.chunks} chunks in ${state.cache.mode.toUpperCase()}`,
 		);
@@ -200,12 +234,36 @@ function renderArtifacts() {
 	markSelected();
 }
 
+function renderJournals() {
+	const list = $("journals");
+	list.replaceChildren();
+	for (const journal of state.journals) {
+		list.append(
+			node(
+				"button",
+				{ class: "card", "data-id": journal.id, onclick: () => selectJournal(journal.id) },
+				node("span", { class: "card-name", text: journal.id }),
+				node("span", {
+					class: "card-meta",
+					text: `${NUM(journal.events)} records · ${journal.checkpoints.length} checkpoints`,
+				}),
+			),
+		);
+	}
+	$("journals-empty").hidden = state.journals.length > 0;
+	$("journals-hint").hidden = state.journals.length > 0;
+	markSelected();
+}
+
 function markSelected() {
 	for (const card of $("artifacts").children) card.classList.toggle("selected", card.dataset.id === state.info?.id);
+	for (const card of $("journals").children)
+		card.classList.toggle("selected", card.dataset.id === state.journal?.id);
 }
 
 function clearSelection() {
 	state.info = null;
+	exitJournalMode();
 	$("empty").hidden = false;
 	$("detail").hidden = true;
 	$("controls").hidden = true;
@@ -219,6 +277,7 @@ function clearSelection() {
 async function select(id, { silent = false } = {}) {
 	const info = state.artifacts.find((artifact) => artifact.id === id);
 	if (!info) return;
+	exitJournalMode();
 	state.info = info;
 	markSelected();
 	$("empty").hidden = true;
@@ -235,8 +294,11 @@ async function select(id, { silent = false } = {}) {
 		...[node("span", { class: "chip", text: header.kernel?.release ?? "?" })]
 			.concat(header.trace ? [node("span", { class: "chip accent", text: "traced" })] : [])
 			.concat(header.distro && header.distro !== "none" ? [node("span", { class: "chip", text: header.distro })] : [])
+			.concat(header.policy?.length ? [node("span", { class: "chip warn", text: `policy ${header.policy.length}` })] : [])
 			.concat(info.issues?.length ? [node("span", { class: "chip bad", text: "incomplete" })] : []),
 	);
+	state.gated = (header.policy?.length ?? 0) > 0;
+	renderPolicy(header.policy ?? []);
 
 	const facts = [
 		["kernel", header.kernel?.source === "bundled" ? `${header.kernel.release} (bundled)` : `${header.kernel?.release} (${header.kernel?.source})`],
@@ -263,6 +325,549 @@ async function select(id, { silent = false } = {}) {
 		$("trace").hidden = true;
 	}
 	if (!silent) setStatus(`${info.id}: ${fmt.bytes(header.snapshot?.bytes ?? 0)} snapshot, ${info.chunks?.length ?? 0} chunks on the server`);
+}
+
+
+/* ── journals: recorded runs, checkpoints, replay ────────────────────────── */
+
+let artifactCommand = null;
+
+function exitJournalMode() {
+	if (!state.journal) return;
+	state.replay?.vm?.stop().catch(() => {});
+	state.journal = null;
+	state.checkpoint = null;
+	state.replay = null;
+	state.run = false;
+	document.body.classList.remove("journal", "no-trace");
+	$("replay-pane").hidden = true;
+	$("replay-lane").replaceChildren();
+	$("back").hidden = true;
+	$("checkpoint").hidden = true;
+	$("replay").hidden = true;
+	$("policy").hidden = true;
+	$("procs").replaceChildren();
+	$("command").closest(".cmd")?.classList.remove("ro");
+	$("command").readOnly = false;
+	if (artifactCommand !== null) {
+		$("command").value = artifactCommand;
+		artifactCommand = null;
+	}
+	const row = document.querySelector(".ruler-row");
+	row.hidden = false;
+	row.querySelector(".gutter").textContent = "tracks";
+	state.gated = false;
+}
+
+function renderPolicy(rules) {
+	const box = $("policy");
+	box.replaceChildren();
+	box.hidden = !rules.length;
+	if (!rules.length) return;
+	box.append(node("span", { class: "lbl", text: "policy" }));
+	for (const rule of rules) {
+		const call = rule.nr === -1 ? "any" : syscallName(rule.nr);
+		const target = rule.to ?? errnoName(rule.err);
+		box.append(
+			node(
+				"span",
+				{ class: "rule" },
+				node("span", { class: "call", text: call }),
+				rule.path ? node("span", { text: `:${rule.path}` }) : null,
+				node("span", { class: "arrow", text: "->" }),
+				node("span", { class: rule.to ? "to" : "err", text: target }),
+			),
+		);
+	}
+}
+
+function updateRuler(journal) {
+	const row = document.querySelector(".ruler-row");
+	row.hidden = !journal.events;
+	if (!journal.events) return;
+	row.querySelector(".gutter").textContent = "journal";
+	const spans = document.querySelectorAll("#ruler span");
+	spans.forEach((span, at) => {
+		const records = Math.round((journal.events * at) / (spans.length - 1));
+		span.textContent = at === spans.length - 1 ? `${NUM(records)} records` : NUM(records);
+	});
+}
+
+function updateCheckpointFrom() {
+	const cp = state.checkpoint;
+	const box = $("checkpoint");
+	if (!cp) {
+		box.replaceChildren(node("span", { class: "k", text: "from" }), node("span", { class: "dim", text: "no checkpoint" }));
+		return;
+	}
+	box.replaceChildren(
+		node("span", { class: "k", text: "from" }),
+		node("b", { text: `#${cp.index}` }),
+		node("span", { class: "dim", text: `${NUM(cp.events)} records · guest ${guestLabel(cp.guestMs)}` }),
+	);
+}
+
+function renderCheckpoints() {
+	const journal = state.journal;
+	const list = $("machines");
+	list.replaceChildren();
+	if (!journal) return;
+	const total = journal.events || 1;
+	const selected = state.checkpoint?.index ?? null;
+	const lane = node("div", { class: "cp-lane" }, node("div", { class: "cp-spine" }));
+	let previous = null;
+	for (const cp of journal.checkpoints) {
+		const close = previous !== null && (cp.events - previous) / total < 0.022;
+		previous = cp.events;
+		lane.append(
+			node(
+				"button",
+				{
+					class: `cp${cp.index === selected ? " sel" : ""}${close ? " alt" : ""}`,
+					style: `left:${(cp.events / total) * 100}%`,
+					"data-cp": String(cp.index),
+					"aria-label": `checkpoint ${cp.index}, ${NUM(cp.events)} records`,
+					onclick: () => selectCheckpoint(cp.index),
+				},
+				node("span", { class: "lab", text: `#${cp.index}` }),
+				node("i", { class: "tick" }),
+				node("span", { class: "num", text: NUM(cp.events) }),
+			),
+		);
+	}
+	if (!journal.checkpoints.length)
+		lane.append(node("span", { class: "cp-note", text: "no checkpoints in this journal" }));
+	list.append(
+		node(
+			"div",
+			{ class: "cp-row" },
+			node(
+				"div",
+				{ class: "cp-gutter" },
+				node("b", { text: String(journal.checkpoints.length) }),
+				node("span", { text: "checkpoints" }),
+			),
+			lane,
+		),
+	);
+	const cp = state.checkpoint;
+	if (cp) {
+		list.append(
+			node(
+				"div",
+				{ class: "cp-detail" },
+				node("span", { class: "idx", text: `#${cp.index}` }),
+				node(
+					"div",
+					{ class: "cp-facts" },
+					node("b", { text: `${NUM(cp.events)} records` }),
+					node("span", { class: "d", text: "·" }),
+					node("span", { text: `guest ${guestLabel(cp.guestMs)}` }),
+					node("span", { class: "d", text: "·" }),
+					node("span", { text: fmt.bytes(cp.bytes) }),
+					node("span", { class: "d", text: "·" }),
+					node("span", { class: "dim", text: cp.artifact ?? "" }),
+				),
+			),
+		);
+	} else {
+		list.append(
+			node(
+				"div",
+				{ class: "cp-detail" },
+				node("span", { class: "idx", text: "—" }),
+				node("div", { class: "cp-facts dim", text: "no checkpoint to restore" }),
+			),
+		);
+	}
+	updateCheckpointFrom();
+}
+
+function selectCheckpoint(index) {
+	if (state.replay?.running) return;
+	const cp = state.journal?.checkpoints.find((entry) => entry.index === index);
+	if (!cp) return;
+	state.checkpoint = cp;
+	renderCheckpoints();
+	renderReplay();
+	updateControls();
+}
+
+async function selectJournal(id, { silent = false } = {}) {
+	const journal = state.journals.find((entry) => entry.id === id);
+	if (!journal) return;
+	if (!state.journal && artifactCommand === null) artifactCommand = $("command").value;
+	const keepCheckpoint = state.journal?.id === journal.id ? state.checkpoint?.index : null;
+	state.journal = journal;
+	state.info = null;
+	state.checkpoint =
+		journal.checkpoints.find((entry) => entry.index === keepCheckpoint) ?? journal.checkpoints[0] ?? null;
+	state.replay = null;
+	state.run = false;
+	state.gated = false;
+	markSelected();
+	document.body.classList.add("journal");
+	document.body.classList.toggle("no-trace", !journal.trace?.records);
+	$("empty").hidden = true;
+	$("detail").hidden = false;
+	$("controls").hidden = false;
+	$("budget").hidden = true;
+	$("policy").hidden = true;
+	$("detail-name").textContent = journal.name ?? journal.id;
+	const chips = [
+		node("span", { class: "chip accent", text: "journal" }),
+		node("span", { class: "chip", text: journal.kernel?.release ?? "?" }),
+	];
+	if (journal.result)
+		chips.push(
+			node("span", {
+				class: `chip ${journal.result.exitCode === 0 ? "good" : "bad"}`,
+				text: `exit ${journal.result.exitCode ?? "?"}`,
+			}),
+		);
+	else chips.push(node("span", { class: "chip", text: "no result" }));
+	$("detail-chips").replaceChildren(...chips);
+	const facts = [
+		[
+			"kernel",
+			journal.kernel?.source ? `${journal.kernel.release} (${journal.kernel.source})` : journal.kernel?.release ?? "?",
+		],
+		["memory", journal.memory ? `${journal.memory} MiB · ${journal.cpus ?? 1} cpu` : "?"],
+		["created", journal.created ? new Date(journal.created).toLocaleString() : "?"],
+		["events", `${NUM(journal.events)} records${journal.dropped ? ` · ${NUM(journal.dropped)} dropped` : ""}`],
+		[
+			"trace",
+			journal.trace?.records ? `${NUM(journal.trace.records)} records · ${fmt.bytes(journal.trace.bytes)}` : "none",
+		],
+	];
+	$("detail-facts").replaceChildren(
+		...facts.flatMap(([key, value]) => [node("dt", { text: key }), node("dd", { text: value })]),
+	);
+	$("command").value = journal.command ?? "";
+	$("command").readOnly = true;
+	$("command").closest(".cmd")?.classList.add("ro");
+	$("back").hidden = true;
+	$("replay").hidden = false;
+	$("checkpoint").hidden = false;
+	renderCheckpoints();
+	renderReplay();
+	$("loadbar").hidden = true;
+	resetTimeline();
+	updateRuler(journal);
+	updateControls();
+	if (!silent)
+		setStatus(
+			`${journal.id} · ${journal.checkpoints.length} checkpoint${journal.checkpoints.length === 1 ? "" : "s"}` +
+				` · ${NUM(journal.events)} records · ${journal.trace?.records ? `${NUM(journal.trace.records)} trace records` : "no trace"}`,
+		);
+	if (journal.trace?.records) {
+		$("trace").hidden = false;
+		await loadJournalTrace(journal);
+	} else {
+		$("trace").hidden = true;
+	}
+}
+
+async function fetchJournalTrace(journal) {
+	if (state.journalTraces.has(journal.id)) return state.journalTraces.get(journal.id);
+	const response = await fetch(`/api/journals/${encodeURIComponent(journal.id)}/trace?limit=100000`);
+	const data = await response.json();
+	if (!response.ok) throw new Error(data.error ?? `HTTP ${response.status}`);
+	const entry = { records: data.records ?? [], total: data.total ?? data.records?.length ?? 0 };
+	state.journalTraces.set(journal.id, entry);
+	return entry;
+}
+
+async function loadJournalTrace(journal) {
+	$("trace-count").textContent = `loading ${NUM(journal.trace.records)} records`;
+	$("trace-bars").replaceChildren();
+	$("procs").replaceChildren();
+	$("events").replaceChildren(
+		node("li", { class: "more", text: `loading trace · ${NUM(journal.trace.records)} records from the journal` }),
+	);
+	try {
+		const entry = await fetchJournalTrace(journal);
+		renderTrace(entry.records, { total: entry.total, procs: true });
+	} catch (error) {
+		showBanner(`trace: ${error?.message ?? error}`);
+	}
+}
+
+async function ensureCheckpointSnapshot(journal, checkpoint) {
+	const key = `${journal.id}:${checkpoint.index}`;
+	if (state.checkpointSnapshots.has(key)) return state.checkpointSnapshots.get(key);
+	const response = await fetch(`/api/journals/${encodeURIComponent(journal.id)}/checkpoints/${checkpoint.index}/snapshot`);
+	if (!response.ok) {
+		const data = await response.json().catch(() => ({}));
+		throw new Error(data.error ?? `snapshot: HTTP ${response.status}`);
+	}
+	const bytes = new Uint8Array(await response.arrayBuffer());
+	state.checkpointSnapshots.set(key, bytes);
+	return bytes;
+}
+
+async function fireCheckpoint() {
+	const journal = state.journal;
+	const checkpoint = state.checkpoint;
+	if (!journal || !checkpoint || state.firing || state.replay?.running) return;
+	if (!journal.command) {
+		showBanner("this journal has no recorded command");
+		return;
+	}
+	showBanner("");
+	state.firing = true;
+	state.run = true;
+	$("replay-pane").hidden = true;
+	updateControls();
+	const count = Number($("count").value);
+	const wallStart = performance.now();
+	resetTimeline();
+	$("machines").replaceChildren();
+	const cards = Array.from({ length: count }, (_, index) => {
+		const card = machineCard(index);
+		$("machines").append(card.node);
+		return card;
+	});
+	$("detail-chips").replaceChildren(
+		node("span", { class: "chip accent", text: "journal" }),
+		node("span", { class: "chip", text: journal.kernel?.release ?? "?" }),
+		node("span", { class: "chip accent", text: `from #${checkpoint.index}` }),
+	);
+	$("detail-facts").replaceChildren(
+		...[
+			[
+				"kernel",
+				journal.kernel?.source
+					? `${journal.kernel.release} (${journal.kernel.source})`
+					: journal.kernel?.release ?? "?",
+			],
+			["memory", journal.memory ? `${journal.memory} MiB · ${journal.cpus ?? 1} cpu` : "?"],
+			["checkpoint", `#${checkpoint.index} · ${NUM(checkpoint.events)} records`],
+			["guest", guestLabel(checkpoint.guestMs)],
+			["snapshot", fmt.bytes(checkpoint.bytes)],
+			["command", "recorded · read-only"],
+		].flatMap(([key, value]) => [node("dt", { text: key }), node("dd", { text: value })]),
+	);
+	updateCheckpointFrom();
+	$("back").hidden = false;
+	try {
+		const bytes = await ensureCheckpointSnapshot(journal, checkpoint);
+		const snapshot = decodeSnapshot(bytes);
+		state.timeline.totals = new Array(cards.length).fill(0);
+		state.timeline.start = 0;
+		layoutTimeline();
+		for (const card of cards) card.start();
+		const runs = await Promise.all(
+			cards.map((card, index) =>
+				runMachine({ card, index, snapshot, info: { kernelUrl: journal.kernelUrl }, command: journal.command }),
+			),
+		);
+		const wall = performance.now() - wallStart;
+		state.timeline.wall = wall;
+		layoutTimeline();
+		const failed = runs.filter((run) => run.error || run.exitCode !== 0);
+		const restores = runs.filter((run) => run.restoreMs).map((run) => run.restoreMs);
+		const range = restores.length ? `${fmt.ms(Math.min(...restores))}–${fmt.ms(Math.max(...restores))} restore` : "";
+		setStatus(
+			`${count} machine${count === 1 ? "" : "s"} in ${fmt.ms(wall)} · from checkpoint #${checkpoint.index}` +
+				`${range ? ` · ${range}` : ""} · ${failed.length ? `${failed.length} failed` : "all green"}`,
+			failed.length ? "bad" : "good",
+		);
+	} catch (error) {
+		showBanner(`${error?.message ?? error}`);
+		setStatus("fire failed", "bad");
+	} finally {
+		state.firing = false;
+		updateControls();
+	}
+}
+
+function backToCheckpoints() {
+	if (!state.journal) return;
+	void selectJournal(state.journal.id, { silent: true });
+}
+
+function compareTrace(recorded, events) {
+	const keep = (event) =>
+		event.kind === "enter" &&
+		event.comm !== "kwtty" &&
+		event.comm !== "kwhotplug" &&
+		event.comm !== "busybox";
+	const shape = (event) => `${event.nr}:${event.name ?? ""}:${event.comm}`;
+	const before = recorded.filter(keep);
+	const after = events.filter(keep);
+	let compared = 0;
+	let matched = 0;
+	const diverged = [];
+	for (let i = 0; i < Math.min(before.length, after.length); i++) {
+		compared++;
+		if (shape(before[i]) === shape(after[i])) matched++;
+		else if (diverged.length < 10) diverged.push({ at: i, expected: shape(before[i]), got: shape(after[i]) });
+	}
+	return { compared, matched, recorded: before.length, replayed: after.length, diverged };
+}
+
+async function replayCheckpoint() {
+	const journal = state.journal;
+	const checkpoint = state.checkpoint;
+	if (!journal || !checkpoint || state.replay?.running || state.firing) return;
+	if (!journal.command) {
+		showBanner("this journal has no recorded command");
+		return;
+	}
+	const token = {};
+	state.replay = { running: true, token, vm: null };
+	renderReplay();
+	updateControls();
+	const started = performance.now();
+	try {
+		const trace = await fetchJournalTrace(journal);
+		const recorded = (trace.records ?? []).slice(checkpoint.events);
+		const bytes = await ensureCheckpointSnapshot(journal, checkpoint);
+		const snapshot = decodeSnapshot(bytes);
+		const vm = await createKernel({
+			restore: snapshot,
+			worker: false,
+			...(journal.kernelUrl ? { kernel: journal.kernelUrl } : {}),
+		});
+		state.replay.vm = vm;
+		const reader = attachTrace(vm);
+		const events = [];
+		const timer = setInterval(() => events.push(...reader.drain()), 5);
+		let result;
+		try {
+			result = await vm.exec("sh", ["-c", journal.command], { timeout: 300000 });
+			events.push(...reader.drain());
+		} finally {
+			clearInterval(timer);
+			reader.close();
+			await vm.stop().catch(() => {});
+		}
+		const match = compareTrace(recorded, events);
+		const elapsed = performance.now() - started;
+		state.replays.set(`${journal.id}:${checkpoint.index}`, { match, result, ms: elapsed });
+		setStatus(
+			`${journal.id} · replay #${checkpoint.index} · ${NUM(match.matched)}/${NUM(match.compared)} calls match` +
+				`${match.recorded !== match.replayed ? ` · recorded ${NUM(match.recorded)}, replayed ${NUM(match.replayed)}` : ""}` +
+				` · ${(elapsed / 1000).toFixed(1)} s`,
+		);
+	} catch (error) {
+		showBanner(`replay: ${error?.message ?? error}`);
+	} finally {
+		if (state.replay?.token === token) state.replay = null;
+		renderReplay();
+		updateControls();
+	}
+}
+
+function renderReplay() {
+	const pane = $("replay-pane");
+	const journal = state.journal;
+	const checkpoint = state.checkpoint;
+	if (!journal || !checkpoint) {
+		pane.hidden = true;
+		$("replay-lane").replaceChildren();
+		return;
+	}
+	const running = state.replay?.running;
+	const stored = state.replays.get(`${journal.id}:${checkpoint.index}`);
+	if (!running && !stored) {
+		pane.hidden = true;
+		$("replay-lane").replaceChildren();
+		return;
+	}
+	pane.hidden = false;
+	const lane = $("replay-lane");
+	if (running) {
+		lane.replaceChildren(
+			node(
+				"div",
+				{ class: "match" },
+				node("b", { class: "run", text: "replay running" }),
+				node("span", {
+					class: "dim",
+					text: `from checkpoint #${checkpoint.index} · restoring the snapshot · comparing after the command`,
+				}),
+			),
+		);
+		return;
+	}
+	const { match, result, ms } = stored;
+	const exit = result?.exitCode ?? result?.signal ?? "?";
+	const seconds = `${(ms / 1000).toFixed(1)} s`;
+	if (!match) {
+		lane.replaceChildren(
+			node(
+				"div",
+				{ class: "match" },
+				node("b", { class: "bad", text: "no recorded trace" }),
+				node("span", {
+					class: "dim",
+					text: `the replay from #${checkpoint.index} exited ${exit} in ${seconds} · nothing to compare`,
+				}),
+			),
+		);
+		return;
+	}
+	const ok = match.compared > 0 && match.matched === match.compared;
+	const pct = match.compared ? ((match.matched / match.compared) * 100).toFixed(1) : "0.0";
+	if (match.compared === 0) {
+		lane.replaceChildren(
+			node(
+				"div",
+				{ class: "match" },
+				node("b", { text: "replayed" }),
+				node("span", {
+					class: "dim",
+					text: `no calls in the recorded trace after #${checkpoint.index} · replayed ${NUM(match.replayed)} · exit ${exit} · ${seconds}`,
+				}),
+			),
+		);
+		return;
+	}
+	lane.replaceChildren(
+		node(
+			"div",
+			{ class: "match" },
+			node("b", { class: ok ? "ok" : "bad", text: ok ? "matched" : "diverged" }),
+			node(
+				"span",
+				{},
+				node("span", { class: "num", text: `${NUM(match.matched)}/${NUM(match.compared)}` }),
+				document.createTextNode(" calls"),
+				ok ? null : document.createTextNode(" matched "),
+				node("span", { class: "pct", text: `(${pct}%)` }),
+			),
+			node("span", {
+				class: "dim",
+				text: `recorded ${NUM(match.recorded)} · replayed ${NUM(match.replayed)} · exit ${exit} · ${seconds}${ok ? " · no divergences" : ""}`,
+			}),
+		),
+	);
+	if (!ok && match.diverged.length) {
+		const dv = node(
+			"div",
+			{ class: "dv" },
+			node(
+				"div",
+				{ class: "dv-head" },
+				node("span", { text: "at" }),
+				node("span", { text: "expected" }),
+				node("span", { text: "got" }),
+			),
+		);
+		for (const row of match.diverged)
+			dv.append(
+				node(
+					"div",
+					{ class: "dv-row" },
+					node("span", { class: "at", text: String(row.at) }),
+					node("span", { class: "ex", text: row.expected }),
+					node("span", { class: "go", text: row.got }),
+				),
+			);
+		lane.append(dv, node("div", { class: "dv-note", text: "nr:name:comm · first divergences in compared-call order" }));
+	}
 }
 
 function updateBudget() {
@@ -357,7 +962,8 @@ async function assemble(info) {
 
 function machineCard(index) {
 	const card = node("article", { class: "machine", "data-state": "queued" });
-	const status = node("span", { class: "state", text: "queued" });
+	const statusText = node("span", { class: "state-text", text: "queued" });
+	const status = node("span", { class: "state" }, statusText, state.gated ? node("span", { class: "gated", text: "gated" }) : null);
 	const time = node("span", { class: "time", text: "" });
 	const detail = node("span", { class: "detail", text: "" });
 	const term = node("pre", { class: "term", text: "" });
@@ -382,7 +988,7 @@ function machineCard(index) {
 		state(value, label, tone = "") {
 			card.dataset.state = value;
 			card.dataset.tone = tone;
-			status.textContent = label;
+			statusText.textContent = label;
 		},
 		time(value) {
 			time.textContent = value === undefined ? "" : fmt.ms(value);
@@ -438,7 +1044,7 @@ function resetTimeline() {
 }
 
 async function fire() {
-	if (state.firing || !state.info) return;
+	if (state.firing || !state.info || state.journal) return;
 	const info = state.info;
 	const count = Number($("count").value);
 	const command = $("command").value.trim();
@@ -547,14 +1153,23 @@ async function runMachine({ card, index, snapshot, info, command }) {
 }
 
 function updateControls() {
-	$("fire").disabled = state.firing || !state.info;
-	$("stop").disabled = state.live.size === 0;
+	const journalMode = Boolean(state.journal);
+	const replaying = Boolean(state.replay?.running);
+	$("fire").disabled =
+		state.firing || replaying || !(journalMode ? state.checkpoint && state.journal.command : state.info);
+	$("stop").disabled = state.live.size === 0 && !replaying;
 	$("command").disabled = state.firing;
-	$("count").disabled = state.firing;
+	$("count").disabled = state.firing || replaying;
+	$("replay").hidden = !journalMode;
+	$("replay").disabled = !journalMode || !state.checkpoint || replaying || state.firing;
+	$("back").hidden = !journalMode || !state.run;
+	$("back").disabled = state.firing || replaying;
+	$("checkpoint").hidden = !journalMode;
 }
 
 async function stopAll() {
 	const vms = [...state.live];
+	if (state.replay?.vm) vms.push(state.replay.vm);
 	await Promise.all(vms.map((vm) => vm.stop().catch(() => {})));
 	state.live.clear();
 	updateControls();
@@ -589,7 +1204,7 @@ function pairCalls(records) {
 	return rows;
 }
 
-function renderTrace(records) {
+function renderTrace(records, { total = records.length, procs = false } = {}) {
 	const rows = pairCalls(records);
 	const t0 = rows[0]?.ts ?? records[0]?.ts ?? 0;
 
@@ -634,12 +1249,33 @@ function renderTrace(records) {
 		}
 		$("trace-count").textContent = needle
 			? `${shown.length} of ${rows.length} calls · filter “${needle}”`
-			: `${rows.length} syscalls · ${records.filter((event) => event.kind === "exit").length} returns`;
+			: procs
+				? `${NUM(total)} records · ${NUM(rows.length)} calls`
+				: `${rows.length} syscalls · ${records.filter((event) => event.kind === "exit").length} returns`;
 		$("events").replaceChildren(list);
 		if (shown.length > 400) {
 			$("events").append(node("li", { class: "more", text: `… ${shown.length - 400} more` }));
 		}
 	};
+	const procsNode = $("procs");
+	if (procs) {
+		const byComm = new Map();
+		for (const row of rows) byComm.set(row.comm, (byComm.get(row.comm) ?? 0) + 1);
+		const rankedComm = [...byComm.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5);
+		procsNode.replaceChildren(
+			node("h2", { text: "by process" }),
+			...rankedComm.map(([comm, count]) =>
+				node(
+					"div",
+					{ class: "prow" },
+					node("span", { text: comm }),
+					node("b", { text: NUM(count) }),
+				),
+			),
+		);
+	} else {
+		procsNode.replaceChildren();
+	}
 	filter.oninput = draw;
 	draw();
 }
@@ -668,14 +1304,19 @@ async function boot() {
 	if (!report.ok) showBanner(`This browser cannot boot the kernel: ${report.problems.join("; ")}`);
 
 	$("refresh").onclick = () => refresh();
-	$("fire").onclick = () => fire();
+	$("fire").onclick = () => (state.journal ? fireCheckpoint() : fire());
+	$("replay").onclick = () => replayCheckpoint();
 	$("stop").onclick = () => stopAll();
+	$("back").onclick = () => backToCheckpoints();
 	$("count").oninput = () => {
 		$("count-out").textContent = $("count").value;
 		updateBudget();
 	};
 	$("command").onkeydown = (event) => {
-		if (event.key === "Enter") fire();
+		if (event.key === "Enter") {
+			if (state.journal) fireCheckpoint();
+			else fire();
+		}
 	};
 
 	updateControls();
@@ -684,8 +1325,15 @@ async function boot() {
 
 	// A deep link for a demo or a script: ?artifact=rack&count=2&fire=1&command=...
 	const params = new URLSearchParams(location.search);
+	const wantedJournal = params.get("journal");
+	if (wantedJournal) {
+		const found = state.journals.find((journal) => journal.id === wantedJournal);
+		if (found) await selectJournal(found.id, { silent: true });
+		const at = params.get("checkpoint");
+		if (found && at !== null) selectCheckpoint(Number(at));
+	}
 	const wanted = params.get("artifact");
-	if (wanted) {
+	if (wanted && !wantedJournal) {
 		const found = state.artifacts.find((artifact) => artifact.id === wanted);
 		if (found) await select(found.id, { silent: true });
 	}

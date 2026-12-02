@@ -493,7 +493,7 @@ async function main() {
     return 0;
   }
   if (values.version) {
-    console.log("armory 0.1.0");
+    console.log("armory 0.4.0");
     return 0;
   }
 

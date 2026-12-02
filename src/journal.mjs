@@ -327,3 +327,63 @@ export async function rewind(dir, { at, command, kernel, store, timeoutMs = 300_
 		await vm.stop();
 	}
 }
+
+/**
+ * Replay a journal's recorded command from a checkpoint (the start by default)
+ * and compare the syscalls it makes with the recorded ones: the same machine,
+ * the same command, and — for a deterministic one — the same trace.
+ */
+export async function replay(dir, { at = 0, kernel, store, timeoutMs = 300_000, fails = [], redirects = [], compare = true } = {}) {
+	const { journal } = await readJournal(dir);
+	const entry = checkpointAt(journal, at);
+	if (!entry) throw new Error(`${dir}: the journal has no checkpoints`);
+	const chunkStore = store ?? new ChunkStore();
+	const { snapshot } = await readArtifact(join(resolve(dir), entry.artifact), { store: chunkStore });
+	const image = await distroImage(journal.distro);
+	const vm = await createKernel({
+		restore: decodeSnapshot(snapshot),
+		...(kernel ? { kernel: resolve(kernel) } : journal.kernel?.path ? { kernel: journal.kernel.path } : {}),
+		...(image ? { distro: image } : {}),
+	});
+	const rules = [...fails, ...redirects];
+	const trap = rules.length ? attachTrap(vm, rules) : null;
+	const reader = attachTrace(vm);
+	const events = [];
+	const timer = setInterval(() => events.push(...reader.drain()), 5);
+	let result;
+	try {
+		result = await vm.exec("sh", ["-c", journal.command], { timeout: timeoutMs });
+		events.push(...reader.drain());
+	} finally {
+		clearInterval(timer);
+		reader.close();
+		await vm.stop();
+	}
+
+	// The recorded trace from the checkpoint on, and how the replay differs.
+	let match = null;
+	if (compare && journal.trace) {
+		const recorded = (await readFile(join(resolve(dir), journal.trace.file), "utf8"))
+			.split("\n")
+			.filter(Boolean)
+			.map((line) => JSON.parse(line))
+			.slice(entry.events);
+		// The command's own syscalls, in order: the exec session's (kwtty) and
+		// the kernel's hotplug helper differ between a run and a replay, and an
+		// exit whose enter is before the checkpoint has no partner.
+		const keep = (event) => event.kind === "enter" && event.comm !== "kwtty" && event.comm !== "kwhotplug" && event.comm !== "busybox";
+		const shape = (event) => `${event.nr}:${event.name ?? ""}:${event.comm}`;
+		const before = recorded.filter(keep);
+		const after = events.filter(keep);
+		let compared = 0;
+		let matched = 0;
+		const diverged = [];
+		for (let i = 0; i < Math.min(before.length, after.length); i++) {
+			compared++;
+			if (shape(before[i]) === shape(after[i])) matched++;
+			else if (diverged.length < 10) diverged.push({ at: i, expected: shape(before[i]), actual: shape(after[i]) });
+		}
+		match = { compared, matched, recorded: before.length, replayed: after.length, diverged };
+	}
+	return { checkpoint: entry, journal, result, events, match, trap: trap?.read() ?? null };
+}

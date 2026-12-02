@@ -47,7 +47,8 @@ node src/cli.mjs trace --kernel kernels/kwtrace.wasm -- 'cat /etc/passwd'
 | `trace` | Boot the traced kernel, run `CMD`, and print every syscall it made, with the paths it named. `--fail` / `--redirect` make a matching syscall answer an error or open another path. |
 | `serve [ARTIFACT\|DIR]` | Put the rack in a browser tab: a local page that restores machines in Web Workers and caches snapshot chunks in OPFS. `--port`, `--host`, `--store`, `--kernel`. |
 | `record DIR -- CMD` | Run `CMD` on the traced kernel and write a journal: its syscall trace, plus a checkpoint snapshot every `--every` records, one before the command and one after it. `--max-checkpoints` (default 64) bounds how many are kept. |
-| `rewind DIR --at N -- CMD` | Restore the last checkpoint at or before record `N` and run `CMD` in that machine. `--list` prints the checkpoints, `--trace` the replay's syscalls, `--fail RULE` makes a syscall answer an error. |
+| `rewind DIR --at N -- CMD` | Restore the last checkpoint at or before record `N` and run `CMD` in that machine. `--list` prints the checkpoints, `--trace` the replay's syscalls, `--fail`/`--redirect` change a syscall. |
+| `replay DIR [--at N]` | Re-run the command the journal recorded from a checkpoint (the start by default) and compare its syscalls with the recorded ones. `--fail`/`--redirect` turn it into a what-if run. |
 
 `--store DIR` (or `$ARMORY_STORE`) picks the chunk store; `--kernel FILE` picks
 the kernel (`kernels/kwtrace.wasm`, or `$ARMORY_KERNEL`, for the tapped one).
@@ -113,6 +114,23 @@ Snapshots are taken while the command runs: the kernel yields to the host every
 20 ms, and the host checkpoints when the interval has passed. The trace rings
 hold 8192 records per CPU; `--every` below that keeps a busy run from dropping
 records, and the journal reports what did drop.
+
+`replay` re-runs the recorded command from a checkpoint and compares the
+syscalls it makes with the recorded ones — same machine, same command, and on a
+deterministic one, the same trace:
+
+```sh
+node src/cli.mjs replay run
+# replay run -> #0 (4 records)
+#   trace     761/761 records match (100.0%), recorded 761, replayed 761
+node src/cli.mjs replay run --fail openat:/tmp/w/f=EACCES
+#   trapped   openat:/tmp/w/f -> EACCES x40
+#   trace     99/641 records match (15.4%), recorded 761, replayed 641
+```
+
+The comparison counts the command's own syscalls in order and ignores the exec
+session's (`kwtty`) and the shell's launcher events, which belong to the host
+rather than the program.
 
 A rewind can also make the replay take the other branch. `--fail` writes a rule
 the kernel checks on the syscall path: a matching call does not run, and returns
@@ -198,9 +216,10 @@ v0. Known limits:
 - in a browser, a fired machine is a worker, and a worker does not expose the
   kernel's memory: the page can fire traced artifacts and show the trace they
   carry, but it cannot record a new trace from a restored machine yet.
-- a replay is not deterministic in general: the clock and process ids are the
-  machine's, not the recording's. `--fail` injects a syscall error, but replaying
-  external input (stdin, the network) is not recorded yet.
+- a replay is deterministic in the command's own syscalls (761/761 on a test
+  loop), but the clock and process ids are the machine's, not the recording's,
+  so a program that reads the wall clock or its pid diverges; external input
+  (stdin, the network) is not recorded yet.
 - the gate denies a syscall or redirects the path it names; it does not rewrite
   other arguments, and it cannot change a successful result yet (a shorter read,
   a different timestamp). Rules are exact (syscall number, exact path, a count);

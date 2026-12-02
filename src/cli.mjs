@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { artifactSize } from "./artifact.mjs";
-import { readJournal, record, rewind } from "./journal.mjs";
+import { readJournal, record, replay, rewind } from "./journal.mjs";
 import { fire, show, snap } from "./rack.mjs";
 import { ChunkStore } from "./store.mjs";
 import { serve } from "./serve.mjs";
@@ -31,6 +31,8 @@ Usage:
                     [--setup CMD] [--kernel FILE] [--distro NAME] [--store DIR] -- COMMAND
   armory rewind DIR [--list] [--at N] [--trace] [--fail RULE] [--redirect RULE]
                     [--json] [--kernel FILE] -- [COMMAND]
+  armory replay DIR [--at N] [--trace] [--fail RULE] [--redirect RULE]
+                    [--no-compare] [--json] [--kernel FILE]
   armory --help | --version
 
 snap freezes one real Linux kernel into a single .armory file. fire restores
@@ -57,6 +59,11 @@ command in that machine — the files, processes and clock of that moment.
 
 snap --fail/--redirect writes the rule into the frozen machine, so every fire
 of that artifact enforces it (it needs --kernel kernels/kwtrace.wasm).
+
+replay re-runs the command a journal recorded, from a checkpoint (the start by
+default), and compares the syscalls it makes with the recorded ones: how many
+match, and the first divergences. It is how a run is checked for determinism,
+and with --fail/--redirect it is a what-if run.
 
 --fail RULE makes a syscall answer an error instead of running: RULE is
 SYSCALL[:PATH][=ERRNO], for example openat:/etc/passwd=EACCES, openat=ENOENT
@@ -343,6 +350,38 @@ function printTrapped(trap) {
 	}
 }
 
+async function cmdReplay(values, positionals) {
+	const [dir] = positionals;
+	if (!dir) throw new Error("replay needs a journal: armory replay DIR [--at N]");
+	const result = await replay(dir, {
+		at: values.at === undefined ? 0 : Number(values.at),
+		kernel: values.kernel,
+		store: values.store ? new ChunkStore(values.store) : undefined,
+		fails: values.fail ?? [],
+		redirects: values.redirect ?? [],
+		compare: !values["no-compare"],
+		timeoutMs: Number(values.timeout),
+	});
+	const entry = result.checkpoint;
+	if (values.json) {
+		console.log(JSON.stringify({ checkpoint: entry, result: result.result, match: result.match, trap: result.trap }, null, 2));
+		return result.result?.exitCode ?? 0;
+	}
+	console.log(`replay ${dir} -> #${entry.index} (${entry.events} records)`);
+	const output = (result.result.stdout + result.result.stderr).replace(/\n+$/, "");
+	if (output) console.log(output.split("\n").map((line) => `  ${line}`).join("\n"));
+	console.log(`  exit ${result.result.exitCode ?? result.result.signal}`);
+	printTrapped(result.trap);
+	if (result.match) {
+		const { compared, matched, recorded, replayed, diverged } = result.match;
+		const percent = compared ? ((matched / compared) * 100).toFixed(1) : "0.0";
+		console.log(`  trace     ${matched}/${compared} records match (${percent}%), recorded ${recorded}, replayed ${replayed}`);
+		for (const row of diverged.slice(0, 5)) console.log(`    at ${row.at}: expected ${row.expected}, got ${row.actual}`);
+	}
+	if (values.trace) printTraceSummary(result.events);
+	return result.result?.exitCode ?? 0;
+}
+
 async function cmdRewind(values, positionals) {
 	const [dir, ...rest] = positionals;
 	if (!dir) throw new Error("rewind needs a journal: armory rewind DIR --at N -- COMMAND");
@@ -435,6 +474,7 @@ async function main() {
       "max-checkpoints": { type: "string", default: "64" },
       fail: { type: "string", multiple: true },
       redirect: { type: "string", multiple: true },
+      "no-compare": { type: "boolean", default: false },
       at: { type: "string" },
       list: { type: "boolean", default: false },
       timeout: { type: "string", default: "600000" },
@@ -474,6 +514,8 @@ async function main() {
       return await cmdRecord(values, rest);
     case "rewind":
       return await cmdRewind(values, rest);
+    case "replay":
+      return await cmdReplay(values, rest);
     case "demo":
       return await cmdDemo(values);
     default:

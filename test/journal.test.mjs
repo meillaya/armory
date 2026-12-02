@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { checkpointAt, readJournal, record, rewind } from "../src/journal.mjs";
+import { checkpointAt, readJournal, record, replay, rewind } from "../src/journal.mjs";
 import { ChunkStore } from "../src/store.mjs";
 
 const kernel = process.env.ARMORY_KERNEL;
@@ -57,4 +57,22 @@ test("a recorded run keeps checkpoints inside it, and a rewind sees the machine 
 	assert.notEqual(denied.result.exitCode, 0);
 	assert.match(denied.result.stderr, /Permission denied/);
 	assert.ok(denied.trap[0].matched >= 1);
+});
+
+test("a journal replays to the same trace, and a rule makes it diverge", { timeout: 300_000, skip }, async () => {
+	const home = await mkdtemp(join(tmpdir(), "armory-replay-"));
+	const store = new ChunkStore(join(home, "store"));
+	const dir = join(home, "run");
+	const command = "mkdir -p /tmp/w; i=0; while [ $i -lt 20 ]; do echo $i > /tmp/w/f; cat /tmp/w/f > /dev/null; i=$((i+1)); done";
+	await record(dir, { command, every: 800, memory: 256, kernel, store, timeoutMs: 120_000 });
+
+	const again = await replay(dir, { at: 0, store });
+	assert.equal(again.result.exitCode, 0);
+	assert.ok(again.match.compared > 100, `only ${again.match.compared} calls compared`);
+	assert.ok(again.match.matched / again.match.compared >= 0.99, `the replay matched ${again.match.matched}/${again.match.compared}`);
+
+	const diverged = await replay(dir, { at: 0, store, fails: ["openat:/tmp/w/f=EACCES"] });
+	assert.match(diverged.result.stdout + diverged.result.stderr, /Permission denied/);
+	assert.ok(diverged.trap[0].matched > 0);
+	assert.ok(diverged.match.matched / diverged.match.compared < 0.99, "the faulted replay did not diverge");
 });

@@ -280,8 +280,8 @@ function updateBudget() {
 function progress(done, total, fromCache) {
 	const bar = $("loadbar");
 	bar.hidden = false;
-	bar.firstElementChild.style.width = `${(done / total) * 100}%`;
-	bar.lastElementChild.textContent = `chunks ${done}/${total}${fromCache ? " · OPFS" : ""}`;
+	bar.querySelector(".loadbar-track i").style.width = `${(done / total) * 100}%`;
+	bar.querySelector(".loadbar-count").textContent = `${done}/${total} chunks${fromCache ? " · opfs" : ""}`;
 }
 
 async function ensureSnapshot(info) {
@@ -558,9 +558,9 @@ function renderTrace(records) {
 					{},
 					node("span", { class: "t", text: `${((row.ts - t0) / 1e6).toFixed(2)}ms` }),
 					node("span", { class: "cpu", text: `[${row.cpu}]` }),
-					node("span", { class: "proc", text: `${row.comm}:${row.pid}` }),
+					node("span", { class: "proc", text: `${row.comm}:${row.pid}`, title: `${row.comm}:${row.pid}` }),
 					node("span", { class: "call", text: syscallName(row.nr) }),
-					node("span", { class: "path", text: row.name ?? "" }),
+					node("span", { class: "path", text: row.name ?? "", title: row.name ?? "" }),
 					node("span", { class: "ret", text: row.ret === undefined ? "" : `= ${row.ret}` }),
 				),
 			);

@@ -76,6 +76,19 @@ jobs:
           cp unkernel/vendor/build/bundle/unkernel.wasm kwtrace.wasm
           sha256sum kwtrace.wasm | tee kwtrace.sha256
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: test with the kernel this release ships
+        env:
+          ARMORY_KERNEL: ${{ github.workspace }}/kwtrace.wasm
+          XDG_CACHE_HOME: ${{ github.workspace }}/.cache
+        run: |
+          mkdir -p "$XDG_CACHE_HOME"
+          npm ci
+          node --test
+
       - uses: actions/upload-artifact@v4
         with:
           name: kwtrace-wasm

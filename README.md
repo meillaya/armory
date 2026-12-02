@@ -82,7 +82,8 @@ record on entry, so a trace is readable without chasing pointers.
 The traced kernel is a build artifact, not a dependency: `kernel/` holds the
 patch, `kernel/README.md` how to build it, `kernel/pin.json` pins the unkernel
 commit and the kernel's sha256, and `.github/workflows/kernel.yml` builds it on a
-`kernel-*` tag.
+`kernel-*` tag. The latest release carries `kwtrace.wasm` and its sha256, so
+`--kernel kwtrace.wasm` works without the toolchain.
 
 ## Time travel
 

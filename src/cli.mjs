@@ -488,12 +488,12 @@ async function main() {
     },
   });
 
-  if (values.help || positionals.length === 0) {
-    console.log(HELP);
-    return 0;
-  }
   if (values.version) {
     console.log("armory 0.4.0");
+    return 0;
+  }
+  if (values.help || positionals.length === 0) {
+    console.log(HELP);
     return 0;
   }
 

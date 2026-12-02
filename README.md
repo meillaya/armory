@@ -186,7 +186,9 @@ node src/cli.mjs serve .          # or: serve path/to/artifacts
 
 The page lists the artifacts that directory holds and fires machines in the tab:
 every machine is a Web Worker with its own kernel, so the restores and the guest
-CPU time overlap instead of sharing the page's thread. Snapshot chunks are kept
+CPU time overlap instead of sharing the page's thread. The run is drawn as one
+clock — a load band, then a track per machine with its restore and run slices on
+the same axis, its terminal output beneath, and the syscall panel under that. Snapshot chunks are kept
 in OPFS, keyed by sha256 and kept raw, so a reload restores without inflating
 anything again — an artifact loads once per browser, and a second artifact reuses
 every chunk it did not change.

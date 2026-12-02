@@ -20,6 +20,7 @@ const state = {
 	live: new Set(),
 	firing: false,
 	busy: false,
+	timeline: { start: 0, wall: 0, axis: 100, totals: [] },
 };
 
 const memoryMiB = (info) =>
@@ -211,7 +212,7 @@ function clearSelection() {
 	$("budget").hidden = true;
 	$("trace").hidden = true;
 	$("machines").replaceChildren();
-	$("loadbar").hidden = true;
+	resetTimeline();
 	markSelected();
 }
 
@@ -224,7 +225,7 @@ async function select(id, { silent = false } = {}) {
 	$("detail").hidden = false;
 	$("controls").hidden = false;
 	$("machines").replaceChildren();
-	$("loadbar").hidden = true;
+	resetTimeline();
 	$("budget").hidden = false;
 	$("detail-name").textContent = info.id;
 
@@ -302,7 +303,6 @@ async function ensureSnapshot(info) {
 	const expected = info.header.snapshot?.sha256 ?? info.header.sha256;
 	if (expected && (await digestHex(bytes)) !== expected) throw new Error("the snapshot's checksum does not match its header");
 	state.snapshots.set(info.id, bytes);
-	$("loadbar").hidden = true;
 
 	const cache = await state.cache.stats();
 	setStatus(
@@ -359,10 +359,23 @@ function machineCard(index) {
 	const card = node("article", { class: "machine", "data-state": "queued" });
 	const status = node("span", { class: "state", text: "queued" });
 	const time = node("span", { class: "time", text: "" });
+	const detail = node("span", { class: "detail", text: "" });
 	const term = node("pre", { class: "term", text: "" });
 	card.append(
-		node("header", {}, node("span", { class: "idx", text: `#${index}` }), status, time),
-		term,
+		node(
+			"header",
+			{ class: "track-head" },
+			node("span", { class: "idx", text: `#${index}` }),
+			status,
+			time,
+			detail,
+		),
+		node(
+			"div",
+			{ class: "lane" },
+			node("div", { class: "segs" }, node("i", { class: "seg restore" }), node("i", { class: "seg run" })),
+			term,
+		),
 	);
 	return {
 		node: card,
@@ -377,7 +390,51 @@ function machineCard(index) {
 		write(value) {
 			term.textContent = value;
 		},
+		start() {
+			card.style.setProperty("--s", String(Math.round(state.timeline.start)));
+		},
+		timing(restoreMs, runMs) {
+			card.style.setProperty("--r", String(Math.round(restoreMs)));
+			card.style.setProperty("--m", String(Math.round(runMs)));
+			detail.textContent = `restore ${fmt.ms(restoreMs)} · run ${fmt.ms(runMs)}`;
+			state.timeline.totals[index] = restoreMs + runMs;
+			layoutTimeline();
+		},
 	};
+}
+
+/** Put the shared time axis on the timeline, and label the ruler with it. */
+function layoutTimeline() {
+	const t = state.timeline;
+	const slowest = t.totals.reduce((max, total) => Math.max(max, total ?? 0), 0);
+	const axis = Math.max(t.start + slowest, t.wall, 100);
+	t.axis = axis;
+	const timeline = document.querySelector(".timeline");
+	if (timeline) timeline.style.setProperty("--axis", String(Math.round(axis)));
+	const spans = document.querySelectorAll("#ruler span");
+	spans.forEach((span, at) => {
+		const ms = Math.round((axis * at) / (spans.length - 1));
+		span.textContent = at === spans.length - 1 ? `${ms} ms` : String(ms);
+	});
+}
+
+/** The load is over: keep the pre-roll band on the axis instead of a spinner. */
+function finishLoad(loadMs, chunks, decodeMs) {
+	const bar = $("loadbar");
+	bar.hidden = false;
+	bar.classList.add("done");
+	bar.style.setProperty("--load", String(Math.round(loadMs)));
+	bar.querySelector(".loadbar-track i").style.width = "";
+	bar.querySelector(".loadbar-count").textContent =
+		`${fmt.ms(loadMs)} · ${chunks} chunks · decode ${fmt.ms(decodeMs)}`;
+}
+
+function resetTimeline() {
+	state.timeline = { start: 0, wall: 0, axis: 100, totals: [] };
+	const bar = $("loadbar");
+	bar.classList.remove("done");
+	bar.hidden = true;
+	layoutTimeline();
 }
 
 async function fire() {
@@ -395,6 +452,7 @@ async function fire() {
 	const cacheBefore = { hits: state.cache.hits, misses: state.cache.misses };
 
 	const wallStart = performance.now();
+	resetTimeline();
 	$("machines").replaceChildren();
 	const cards = Array.from({ length: count }, (_, index) => {
 		const card = machineCard(index);
@@ -410,8 +468,17 @@ async function fire() {
 		const snapshot = decodeSnapshot(bytes);
 		const decodeMs = performance.now() - decodeStart;
 
+		state.timeline.totals = new Array(cards.length).fill(0);
+		state.timeline.start = loadMs > 5 ? loadMs + decodeMs : 0;
+		layoutTimeline();
+		if (loadMs > 5) finishLoad(loadMs, info.chunks?.length ?? 0, decodeMs);
+		else $("loadbar").hidden = true;
+		for (const card of cards) card.start();
+
 		const runs = await Promise.all(cards.map((card, index) => runMachine({ card, index, snapshot, info, command })));
 		const wall = performance.now() - wallStart;
+		state.timeline.wall = wall;
+		layoutTimeline();
 		const failed = runs.filter((run) => run.error || run.exitCode !== 0);
 		const restores = runs.filter((run) => run.restoreMs).map((run) => run.restoreMs);
 		const range = restores.length
@@ -460,6 +527,7 @@ async function runMachine({ card, index, snapshot, info, command }) {
 		});
 		const runMs = performance.now() - runStart;
 		card.time(restoreMs + runMs);
+		card.timing(restoreMs, runMs);
 		const output = (result.stdout ?? "") + (result.stderr ?? "");
 		card.write(output.replace(/\n+$/, "") || "(no output)");
 		const code = result.exitCode ?? `signal ${result.signal}`;
@@ -529,7 +597,6 @@ function renderTrace(records) {
 	for (const row of rows) counts.set(syscallName(row.nr), (counts.get(syscallName(row.nr)) ?? 0) + 1);
 	const ranked = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12);
 	const top = ranked[0]?.[1] ?? 1;
-	$("trace-count").textContent = `${rows.length} syscalls · ${records.filter((event) => event.kind === "exit").length} returns`;
 	$("trace-bars").replaceChildren(
 		...ranked.map(([name, count]) =>
 			node(
@@ -565,6 +632,9 @@ function renderTrace(records) {
 				),
 			);
 		}
+		$("trace-count").textContent = needle
+			? `${shown.length} of ${rows.length} calls · filter “${needle}”`
+			: `${rows.length} syscalls · ${records.filter((event) => event.kind === "exit").length} returns`;
 		$("events").replaceChildren(list);
 		if (shown.length > 400) {
 			$("events").append(node("li", { class: "more", text: `… ${shown.length - 400} more` }));

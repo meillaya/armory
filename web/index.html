@@ -4,104 +4,105 @@
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<meta name="color-scheme" content="dark" />
-		<title>armory — a rack in a tab</title>
+		<title>armory — tracks</title>
 		<link rel="stylesheet" href="/assets/style.css" />
 	</head>
 	<body>
-		<header class="top">
-			<div class="brand">
+		<div class="topwrap">
+			<header class="top">
 				<span class="mark" aria-hidden="true"></span>
-				<h1>armory</h1>
-				<p class="sub">a rack in a tab</p>
-			</div>
-			<div class="chips" id="chips"></div>
-		</header>
-
-		<main>
-			<aside class="rail">
-				<div class="rail-head">
-					<h2>artifacts</h2>
-					<button id="refresh" class="ghost" title="rescan the server">refresh</button>
-				</div>
+				<span class="word">armory</span>
 				<div id="artifacts" class="artifacts"></div>
-				<p class="hint" id="hint">
-					run <code>armory snap</code> in the served directory, then refresh.
-				</p>
-			</aside>
-
-			<section class="desk">
-				<div id="banner" class="banner" role="alert" hidden></div>
-
-				<div id="empty" class="empty">
-					<h2>no artifacts</h2>
-					<p>
-						armory snap freezes a running Linux machine into an artifact. this page fires copies of it in
-						workers.
-					</p>
-					<code class="empty-cmd">armory snap --distro none</code>
+				<div class="top-right">
+					<div class="chips" id="chips"></div>
+					<button id="refresh" class="refresh" title="rescan the server">refresh</button>
 				</div>
+			</header>
+			<p class="hint" id="hint">
+				run <code>armory snap</code> in the served directory, then refresh.
+			</p>
+			<div id="banner" class="banner" role="alert" hidden></div>
+		</div>
 
-				<article id="detail" hidden>
-					<p class="eyebrow">artifact</p>
-					<div class="detail-head">
-						<h2 id="detail-name"></h2>
-						<div class="chips" id="detail-chips"></div>
-					</div>
+		<section class="head">
+			<article id="detail" hidden>
+				<div class="detail-line">
+					<h1 id="detail-name"></h1>
+					<div class="chips" id="detail-chips"></div>
 					<dl class="facts" id="detail-facts"></dl>
-				</article>
-
-				<div class="controls" id="controls" hidden>
-					<label class="command">
-						<span class="lbl">command</span>
-						<span class="field">
-							<input id="command" spellcheck="false" autocomplete="off"
-								value="uname -r; echo machine=$ARMORY_MACHINE; date +%s%3N" />
-							<span class="enter" aria-hidden="true">↵ fire</span>
-						</span>
-					</label>
-					<label class="count">
-						<span class="lbl">machines <output id="count-out">4</output></span>
-						<span class="slider">
-							<input id="count" type="range" min="1" max="8" value="4" />
-							<span class="ticks" aria-hidden="true">
-								<i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
-							</span>
-						</span>
-					</label>
-					<div class="actions">
-						<button id="fire" class="primary">fire</button>
-						<button id="stop" class="ghost" disabled>stop</button>
-					</div>
 				</div>
-				<p class="budget" id="budget" hidden></p>
-
-				<div class="loadbar" id="loadbar" hidden>
-					<span class="loadbar-label">loading snapshot</span>
-					<div class="loadbar-track"><i></i></div>
-					<span class="loadbar-count"></span>
+			</article>
+			<div class="controls" id="controls" hidden>
+				<label class="cmd">
+					<span class="lbl">command</span>
+					<span class="inp">
+						<input id="command" spellcheck="false" autocomplete="off"
+							value="uname -r; echo machine=$ARMORY_MACHINE; date +%s%3N" />
+						<span class="enter" aria-hidden="true">↵ fire</span>
+					</span>
+				</label>
+				<label class="count">
+					<span class="lbl">machines</span>
+					<span class="range">
+						<input id="count" type="range" min="1" max="8" value="4" />
+						<output id="count-out">4</output>
+					</span>
+				</label>
+				<div class="actions">
+					<button id="fire" class="primary">fire</button>
+					<button id="stop" class="ghost" disabled>stop</button>
 				</div>
+			</div>
+			<p class="budget" id="budget" hidden></p>
+		</section>
 
-				<div class="rack" id="machines"></div>
-
-				<details id="trace" class="trace" hidden>
-					<summary>
-						<span class="trace-title">syscall trace</span>
-						<span class="trace-count" id="trace-count"></span>
-					</summary>
-					<div class="trace-head">
-						<div class="trace-bars" id="trace-bars"></div>
-						<label class="trace-find">
-							<span class="lbl">filter</span>
-							<input id="trace-filter" placeholder="openat, /etc, cat…" spellcheck="false" />
-						</label>
-					</div>
-					<div class="events-head" aria-hidden="true">
-						<span>time</span><span>cpu</span><span>proc</span><span>call</span><span>path</span><span>ret</span>
-					</div>
-					<ol class="events" id="events"></ol>
-				</details>
-			</section>
+		<main class="timeline">
+			<div class="ruler-row">
+				<span class="gutter">tracks</span>
+				<div class="ruler" id="ruler" aria-hidden="true">
+					<span>0</span><span>0</span><span>0</span><span>0</span><span>0</span><span>0 ms</span>
+				</div>
+			</div>
+			<div class="loadbar" id="loadbar" hidden>
+				<span class="loadbar-label">load</span>
+				<div class="loadbar-track"><i></i></div>
+				<span class="loadbar-count"></span>
+			</div>
+			<div class="tracks" id="machines"></div>
+			<div class="empty" id="empty">
+				<h2>no artifacts</h2>
+				<p>
+					armory snap freezes a running Linux machine into an artifact. this page fires copies of it in
+					workers.
+				</p>
+				<code>armory snap --distro none</code>
+			</div>
 		</main>
+
+		<section class="trace-pane">
+			<details id="trace" class="trace" open hidden>
+				<summary>
+					<span class="trace-title">syscall trace</span>
+					<span class="trace-count" id="trace-count"></span>
+				</summary>
+				<div class="trace-body">
+					<div class="mix">
+						<h2>syscall mix</h2>
+						<div class="bars" id="trace-bars"></div>
+					</div>
+					<div class="calls">
+						<div class="calls-head">
+							<h2>calls</h2>
+							<input id="trace-filter" placeholder="filter: openat, /etc, cat…" spellcheck="false" />
+						</div>
+						<div class="events-head" aria-hidden="true">
+							<span>time</span><span>cpu</span><span>proc</span><span>call</span><span>path</span><span>ret</span>
+						</div>
+						<ol class="events" id="events"></ol>
+					</div>
+				</div>
+			</details>
+		</section>
 
 		<footer class="status" id="status" role="status" aria-live="polite">booting…</footer>
 		<script type="module" src="/assets/app.mjs"></script>

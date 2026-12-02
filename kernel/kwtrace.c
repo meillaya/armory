@@ -82,10 +82,49 @@ static void kw_trace_name(char *dst, long nr, const struct pt_regs *regs)
 	dst[KW_TRACE_PATH - 1] = 0;
 }
 
+static bool kw_trace_wanted(long nr);
+
+/* Mark the enter record this syscall just wrote: its path was replaced. */
+static void kw_trap_mark_rewritten(long nr)
+{
+	unsigned int cpu = smp_processor_id();
+	struct kw_trace_ring *r = &kw_trace.rings[cpu];
+	u32 head = READ_ONCE(r->head);
+	u32 tail = READ_ONCE(r->tail);
+	struct kw_trace_rec *rec;
+
+	if (head == tail || !kw_trace_wanted(nr))
+		return;
+	rec = &r->rec[(head - 1) % KW_TRACE_RING];
+	if (rec->kind == KW_TRACE_ENTER && rec->nr == nr &&
+	    rec->pid == task_pid_nr(current))
+		rec->flags |= KW_TRACE_REC_REWRITTEN;
+}
+
+/*
+ * Replace the path a call names, in place. The rule can only do that when the
+ * replacement fits the original string's bytes (the buffer is at least that
+ * long); a read-only buffer (a string literal) answers EFAULT instead.
+ */
+static long kw_trap_rewrite(long nr, struct pt_regs *regs, const char *to, const char *from)
+{
+	u64 arg = kw_trace_path_arg(nr, regs);
+	size_t length = strlen(to) + 1;
+	size_t room = strlen(from) + 1;
+
+	if (!arg)
+		return -EINVAL;
+	if (length > room)
+		return -ENAMETOOLONG;
+	if (copy_to_user((void __user *)(unsigned long)arg, to, length))
+		return -EFAULT;
+	return 0;
+}
+
 /*
  * The host's gate: a matching rule answers the call with an error and keeps it
- * from running. Checked after the tracer/seccomp hooks, so a call they skipped
- * is not gated again.
+ * from running, or rewrites its path and lets it run. Checked after the
+ * tracer/seccomp hooks, so a call they skipped is not gated again.
  */
 bool kw_trap_syscall(struct pt_regs *regs, long nr)
 {
@@ -99,6 +138,7 @@ bool kw_trap_syscall(struct pt_regs *regs, long nr)
 	kw_trace_name(path, nr, regs);
 	for (i = 0; i < READ_ONCE(kw_trap.nr_rules); i++) {
 		struct kw_trap_rule *rule = &kw_trap.rules[i];
+		long error;
 
 		if (rule->nr >= 0 && rule->nr != nr)
 			continue;
@@ -107,6 +147,15 @@ bool kw_trap_syscall(struct pt_regs *regs, long nr)
 		if (rule->count && READ_ONCE(rule->matched) >= rule->count)
 			continue;
 		WRITE_ONCE(rule->matched, rule->matched + 1);
+		if (rule->to[0]) {
+			error = kw_trap_rewrite(nr, regs, rule->to, path);
+			if (error) {
+				regs->user.x[0] = error;
+				return true;
+			}
+			kw_trap_mark_rewritten(nr);
+			return false;
+		}
 		regs->user.x[0] = -(long)rule->err;
 		return true;
 	}

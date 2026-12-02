@@ -284,7 +284,7 @@ function kernelFor(journal, override) {
  * report). The trace of the replayed command is returned when the kernel is the
  * traced one.
  */
-export async function rewind(dir, { at, command, kernel, store, timeoutMs = 300_000, trace = false, fails = [] } = {}) {
+export async function rewind(dir, { at, command, kernel, store, timeoutMs = 300_000, trace = false, fails = [], redirects = [] } = {}) {
 	const { journal } = await readJournal(dir);
 	const entry = checkpointAt(journal, at);
 	if (!entry) throw new Error(`${dir}: the journal has no checkpoints`);
@@ -297,7 +297,8 @@ export async function rewind(dir, { at, command, kernel, store, timeoutMs = 300_
 		...(image ? { distro: image } : {}),
 	});
 
-	const trap = fails.length ? attachTrap(vm, fails) : null;
+	const rules = [...fails, ...redirects];
+	const trap = rules.length ? attachTrap(vm, rules) : null;
 
 	let reader = null;
 	if (trace || command) {

@@ -70,17 +70,23 @@ kernel this repository was developed against.
 
 ## The gate
 
-The same tap can make a syscall answer an error instead of running: `struct
-kw_trap` (exported as `kw_trap`, written by `src/trap.mjs`) holds up to 16
-rules. A rule names a syscall (`nr`, `-1` for any), an optional path the call
-must name, a positive `errno`, and a `count` (`0`: every matching call); the
-kernel bumps `matched` and sets the return value to `-errno`, and the call does
-not run. It is checked in `do_syscall()` after the tracer and seccomp hooks, so
-a call they skipped is not gated twice, and the trace record for a gated call
-has `KW_TRACE_REC_RAN` clear.
+The same tap can make a syscall answer an error instead of running, or open
+another path: `struct kw_trap` (exported as `kw_trap`, written by
+`src/trap.mjs`) holds up to 16 rules. A rule names a syscall (`nr`, `-1` for
+any), an optional path the call must name, a `count` (`0`: every matching
+call), and then one of:
 
-The host writes the rules with `on` clear and turns it on last, so a running
-guest never sees a half-written rule.
+- `err` > 0: the call does not run; the return value is `-err`, and the trace
+  record has `KW_TRACE_REC_RAN` clear.
+- `to`: the call runs, but the path argument is rewritten in place first. The
+  replacement must fit the original string's bytes (the buffer is at least
+  that long) or the call answers `ENAMETOOLONG`; a read-only argument answers
+  `EFAULT`. The enter record keeps the path the program asked for and gets
+  `KW_TRACE_REC_REWRITTEN`.
+
+It is checked in `do_syscall()` after the tracer and seccomp hooks, so a call
+they skipped is not gated twice. The host writes the rules with `on` clear and
+turns it on last, so a running guest never sees a half-written rule.
 
 ## ABI
 

@@ -16,10 +16,11 @@ export { syscallName };
  * syscall records the kernel published while it ran. The machine is stopped
  * before this resolves.
  */
-export async function traceCommand(kernelPath, command, { memoryMiB = 1024, cpus = 1, onlyNr = -1, filterTgid = 0, fails = [] } = {}) {
+export async function traceCommand(kernelPath, command, { memoryMiB = 1024, cpus = 1, onlyNr = -1, filterTgid = 0, fails = [], redirects = [] } = {}) {
 	// kernelPath is a path (or a file: URL): the SDK takes both on Node.
 	const vm = await createKernel({ kernel: resolve(kernelPath), memoryMiB, cpus });
-	const trap = fails.length ? attachTrap(vm, fails) : null;
+	const rules = [...fails, ...redirects];
+	const trap = rules.length ? attachTrap(vm, rules) : null;
 	const reader = attachTrace(vm, { onlyNr, filterTgid });
 	const events = [];
 	const timer = setInterval(() => events.push(...reader.drain()), 5);

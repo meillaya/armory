@@ -36,6 +36,7 @@
 
 /* kw_trace_rec.flags */
 #define KW_TRACE_REC_RAN	1	/* the syscall ran (not skipped by a tracer or seccomp) */
+#define KW_TRACE_REC_REWRITTEN	2	/* the gate replaced the path this call names */
 
 struct kw_trace_rec {
 	u64 ts;			/* ktime_get_ns() at the record */
@@ -79,16 +80,17 @@ struct kw_trace {
  * host chose, without the call itself running (the trap record says so), which
  * is what makes a replayed run diverge on purpose.
  */
-#define KW_TRAP_VERSION		1
+#define KW_TRAP_VERSION		2
 #define KW_TRAP_RULES		16
 #define KW_TRAP_PATH		KW_TRACE_PATH
 
 struct kw_trap_rule {
 	s32 nr;			/* -1: every syscall */
 	u32 count;		/* 0: every time; else how many calls it catches */
-	s32 err;		/* the positive errno the call returns */
+	s32 err;		/* the positive errno the call returns (a deny rule) */
 	u32 matched;		/* kernel: calls it caught, for the host to read */
 	char path[KW_TRAP_PATH];	/* "" = any; else the call's path must equal it */
+	char to[KW_TRAP_PATH];	/* a redirect target; "" = deny with err instead */
 };
 
 struct kw_trap {
@@ -104,7 +106,11 @@ struct pt_regs;
 extern struct kw_trace kw_trace;
 extern struct kw_trap kw_trap;
 
-/* True when a rule caught this call (x0 is set to -errno then). */
+/*
+ * True when a rule denied this call (x0 is set to -errno then, and it must not
+ * run). A redirect rule rewrites the path in place and returns false, so the
+ * call runs on the new path; the trace's enter record is flagged.
+ */
 bool kw_trap_syscall(struct pt_regs *regs, long nr);
 
 static __always_inline bool kw_trace_active(void)

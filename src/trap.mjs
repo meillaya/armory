@@ -7,12 +7,12 @@
 // the trace shows as a record with KW_TRACE_REC_RAN clear.
 import { SYSCALLS } from "./syscalls.mjs";
 
-export const TRAP_VERSION = 1;
+export const TRAP_VERSION = 2;
 export const TRAP_RULES = 16;
 
 const HDR = { version: 0, on: 4, nrRules: 8, rules: 16 };
-const RULE = { nr: 0, count: 4, err: 8, matched: 12, path: 16 };
-const RULE_SIZE = RULE.path + 128;
+const RULE = { nr: 0, count: 4, err: 8, matched: 12, path: 16, to: 144 };
+const RULE_SIZE = RULE.to + 128;
 
 export const ERRNO = {
 	EPERM: 1,
@@ -44,15 +44,16 @@ function parseErrno(value) {
 }
 
 /**
- * A rule: `SYSCALL[:PATH][=ERRNO]`, where SYSCALL is a name, a number, or `*`
- * for every syscall, and ERRNO defaults to EACCES. `count` limits how many
- * calls it catches (0: every one).
+ * A rule: `SYSCALL[:PATH][=ERRNO]` or `SYSCALL:PATH=TO`, where SYSCALL is a
+ * name, a number, or `*` for every syscall. `=ERRNO` denies the call (the
+ * default when there is no target); `=TO` redirects it to another absolute path.
+ * `count` limits how many calls it catches (0: every one).
  */
 export function parseRule(text, { err = ERRNO.EACCES, count = 0 } = {}) {
 	if (typeof text !== "string" || !text.trim()) throw new Error("a trap rule needs a syscall: openat:/path=EACCES, openat=ENOENT, or *=EIO");
 	const eq = text.lastIndexOf("=");
 	const body = eq < 0 ? text : text.slice(0, eq);
-	const errno = eq < 0 ? err : parseErrno(text.slice(eq + 1));
+	const target = eq < 0 ? "" : text.slice(eq + 1).trim();
 	const colon = body.indexOf(":");
 	const call = (colon < 0 ? body : body.slice(0, colon)).trim();
 	const path = colon < 0 ? "" : body.slice(colon + 1);
@@ -63,7 +64,21 @@ export function parseRule(text, { err = ERRNO.EACCES, count = 0 } = {}) {
 	else if (NUMBER.has(call)) nr = NUMBER.get(call);
 	else throw new Error(`unknown syscall ${call} (see src/syscalls.mjs)`);
 	if (path.length > 127) throw new Error(`the path in ${text} is longer than 127 bytes`);
-	return { nr, path, err: errno, count };
+	let to = "";
+	let errno = err;
+	if (target) {
+		if (/^\d+$/.test(target) || target.toUpperCase() in ERRNO) {
+			errno = parseErrno(target);
+		} else if (/^[A-Z][A-Z0-9_]*$/.test(target)) {
+			throw new Error(`unknown errno ${target} (try ${Object.keys(ERRNO).join(", ")} or a number)`);
+		} else {
+			if (!target.startsWith("/")) throw new Error(`a redirect target must be an absolute path: ${target}`);
+			if (target.length > 127) throw new Error(`the redirect target in ${text} is longer than 127 bytes`);
+			to = target;
+			errno = 0;
+		}
+	}
+	return { nr, path, err: errno, to, count };
 }
 
 /**
@@ -98,6 +113,10 @@ export function attachTrap(vm, rules) {
 		if (bytes.length > 127) throw new Error(`trap: the path of rule ${index} is longer than 127 bytes`);
 		new Uint8Array(memory.buffer, at + RULE.path, 128).fill(0);
 		new Uint8Array(memory.buffer, at + RULE.path, bytes.length).set(bytes);
+		const to = encoder.encode(rule.to ?? "");
+		if (to.length > 127) throw new Error(`trap: the redirect of rule ${index} is longer than 127 bytes`);
+		new Uint8Array(memory.buffer, at + RULE.to, 128).fill(0);
+		new Uint8Array(memory.buffer, at + RULE.to, to.length).set(to);
 	});
 	view.setUint32(address + HDR.on, 1, true);
 
@@ -109,6 +128,7 @@ export function attachTrap(vm, rules) {
 			return list.map((rule, index) => ({
 				nr: rule.nr,
 				path: rule.path ?? "",
+				to: rule.to ?? "",
 				err: rule.err,
 				matched: current.getUint32(address + HDR.rules + index * RULE_SIZE + RULE.matched, true),
 			}));

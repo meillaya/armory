@@ -44,7 +44,7 @@ node src/cli.mjs trace --kernel kernels/kwtrace.wasm -- 'cat /etc/passwd'
 | `fire FILE -n N -- CMD` | Restore N independent machines from `FILE` and run `CMD` in each, spread over `--workers N` worker threads (default: one per machine). Each machine sees its index as `$ARMORY_MACHINE`. `--json` for machine output. |
 | `show FILE` | Print the artifact header. `--trace` adds the syscall timeline summary; `--json` dumps everything. |
 | `demo` | snap + fire + a summary, with timings. |
-| `trace` | Boot the traced kernel, run `CMD`, and print every syscall it made, with the paths it named. `--fail RULE` makes a matching syscall answer an error instead of running. |
+| `trace` | Boot the traced kernel, run `CMD`, and print every syscall it made, with the paths it named. `--fail` / `--redirect` make a matching syscall answer an error or open another path. |
 | `serve [ARTIFACT\|DIR]` | Put the rack in a browser tab: a local page that restores machines in Web Workers and caches snapshot chunks in OPFS. `--port`, `--host`, `--store`, `--kernel`. |
 | `record DIR -- CMD` | Run `CMD` on the traced kernel and write a journal: its syscall trace, plus a checkpoint snapshot every `--every` records, one before the command and one after it. `--max-checkpoints` (default 64) bounds how many are kept. |
 | `rewind DIR --at N -- CMD` | Restore the last checkpoint at or before record `N` and run `CMD` in that machine. `--list` prints the checkpoints, `--trace` the replay's syscalls, `--fail RULE` makes a syscall answer an error. |
@@ -129,6 +129,18 @@ to `EACCES`, `count` limits how many calls it catches), up to 16 rules. It is
 the same tap, one more field: no ptrace, no seccomp, no eBPF, nothing for the
 guest to detect.
 
+`--redirect` goes further: `SYSCALL:FROM=TO` rewrites the path the call names
+before it runs, so the program reads another file without knowing. The kernel
+copies `TO` over the program's own argument buffer, so it must fit the original
+path's bytes; a read-only argument (a string literal) answers `EFAULT` instead.
+The trace marks the call as rewritten and still shows the path the program
+asked for:
+
+```sh
+node src/cli.mjs trace --kernel kernels/kwtrace.wasm \
+  --redirect openat:/etc/passwd=/etc/group -- 'cat /etc/passwd'
+```
+
 ## In a browser
 
 ```sh
@@ -171,8 +183,9 @@ v0. Known limits:
 - a replay is not deterministic in general: the clock and process ids are the
   machine's, not the recording's. `--fail` injects a syscall error, but replaying
   external input (stdin, the network) is not recorded yet.
-- the gate answers a syscall with an error; it cannot rewrite its arguments or
-  its successful result yet (a path redirect, a shorter read).
+- the gate denies a syscall or redirects the path it names; it does not rewrite
+  other arguments, and it cannot change a successful result yet (a shorter read,
+  a different timestamp).
 - a traced artifact records from after boot: the boot's own syscalls are not in
   it.
 

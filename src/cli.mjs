@@ -24,12 +24,12 @@ Usage:
   armory show FILE [--json] [--trace] [--store DIR]
   armory demo [-n COUNT]
   armory trace [--kernel FILE] [--cpus N] [--only-nr N] [--max N] [--fail RULE]
-               [--json] -- COMMAND
+               [--redirect RULE] [--json] -- COMMAND
   armory serve [ARTIFACT|DIR] [--port N] [--host HOST] [--store DIR] [--kernel FILE]
   armory record DIR [--every N] [--max-checkpoints N] [--memory MiB] [--cpus N]
                     [--setup CMD] [--kernel FILE] [--distro NAME] [--store DIR] -- COMMAND
-  armory rewind DIR [--list] [--at N] [--trace] [--fail RULE] [--json]
-                    [--kernel FILE] -- [COMMAND]
+  armory rewind DIR [--list] [--at N] [--trace] [--fail RULE] [--redirect RULE]
+                    [--json] [--kernel FILE] -- [COMMAND]
   armory --help | --version
 
 snap freezes one real Linux kernel into a single .armory file. fire restores
@@ -56,8 +56,11 @@ command in that machine — the files, processes and clock of that moment.
 
 --fail RULE makes a syscall answer an error instead of running: RULE is
 SYSCALL[:PATH][=ERRNO], for example openat:/etc/passwd=EACCES, openat=ENOENT
-or *=EIO (ERRNO defaults to EACCES). It needs the traced kernel; on rewind it
-is how a replayed run diverges from the recorded one.`;
+or *=EIO (ERRNO defaults to EACCES). --redirect RULE sends a path-naming call
+somewhere else instead: SYSCALL:FROM=TO, e.g. openat:/etc/passwd=/etc/group
+(TO is written over the program's own argument, so it must fit). Both need the
+traced kernel; on rewind they are how a replayed run diverges from the
+recorded one.`;
 
 const kb = (bytes) => `${(bytes / 1024).toFixed(1)} KiB`;
 const mib = (bytes) => `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
@@ -190,6 +193,7 @@ async function cmdTrace(values, positionals) {
     cpus: Number(values.cpus),
     onlyNr,
     fails: values.fail ?? [],
+    redirects: values.redirect ?? [],
   });
 
   // Pair each enter with its exit so a row can show the return value.
@@ -317,7 +321,8 @@ function printTrapped(trap) {
 	for (const rule of trap ?? []) {
 		if (!rule.matched) continue;
 		const call = rule.nr === -1 ? "any syscall" : syscallName(rule.nr);
-		console.log(`  trapped   ${call}${rule.path ? ":" + rule.path : ""} -> ${errnoName(rule.err)} x${rule.matched}`);
+		const action = rule.to ? `-> ${rule.to}` : `-> ${errnoName(rule.err)}`;
+		console.log(`  trapped   ${call}${rule.path ? ":" + rule.path : ""} ${action} x${rule.matched}`);
 	}
 }
 
@@ -344,6 +349,7 @@ async function cmdRewind(values, positionals) {
 		store: values.store ? new ChunkStore(values.store) : undefined,
 		trace: values.trace,
 		fails: values.fail ?? [],
+		redirects: values.redirect ?? [],
 		timeoutMs: Number(values.timeout),
 	});
 	if (values.json) {
@@ -411,6 +417,7 @@ async function main() {
       every: { type: "string", default: "1000" },
       "max-checkpoints": { type: "string", default: "64" },
       fail: { type: "string", multiple: true },
+      redirect: { type: "string", multiple: true },
       at: { type: "string" },
       list: { type: "boolean", default: false },
       timeout: { type: "string", default: "600000" },

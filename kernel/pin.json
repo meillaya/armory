@@ -10,8 +10,8 @@
   },
   "kernel": {
     "file": "kernels/kwtrace.wasm",
-    "sha256": "fd412def25feeae4533ee658914ab62f4a40edbe7cee4a428d0c6482f3aa5c74",
-    "size": 14891600,
+    "sha256": "7171d4ad9b43ab51d7ac4b57d1514217fecd86b8221b6b832704f757ba2ec372",
+    "size": 14894300,
     "release": "7.3.4+",
     "cpus": [
       1,

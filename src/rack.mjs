@@ -14,6 +14,7 @@ import { createKernel, decodeSnapshot, encodeSnapshot, fetchDistro } from "unker
 import { readArtifact, readHeader, writeArtifact } from "./artifact.mjs";
 import { ChunkStore, sha256 } from "./store.mjs";
 import { attachTrace } from "./trace.mjs";
+import { attachTrap } from "./trap.mjs";
 
 const now = () => performance.now();
 const ms = (start) => Math.round(now() - start);
@@ -41,6 +42,7 @@ export async function snap({
 	inline = false,
 	base = null,
 	store,
+	rules = [],
 }) {
 	const chunkStore = store ?? new ChunkStore();
 	const bootStart = now();
@@ -77,6 +79,17 @@ export async function snap({
 			}
 		}
 
+		// The gate lives in the guest's memory, so a policy written before the
+		// snapshot is part of the artifact: every restore enforces it, without
+		// a host or a worker to set it up again.
+		if (rules.length) {
+			try {
+				attachTrap(vm, rules);
+			} catch (error) {
+				throw new Error(`a policy needs the traced kernel: ${error?.message ?? error}`);
+			}
+		}
+
 		const snapStart = now();
 		let encoded;
 		if (reader) {
@@ -104,6 +117,7 @@ export async function snap({
 				memory,
 				setup: setup ?? null,
 				note: note ?? null,
+				policy: rules.length ? rules.map(({ nr, path, to, err, count }) => ({ nr, path, to: to || null, err, count })) : null,
 				traceDropped: reader ? reader.dropped : null,
 			},
 		});

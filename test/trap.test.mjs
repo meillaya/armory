@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import { createKernel } from "unkernel";
 
+import { readHeader } from "../src/artifact.mjs";
+import { fire, snap } from "../src/rack.mjs";
+import { ChunkStore } from "../src/store.mjs";
 import { SYSCALLS } from "../src/syscalls.mjs";
 import { attachTrace } from "../src/trace.mjs";
 import { attachTrap, errnoName, parseRule } from "../src/trap.mjs";
@@ -93,5 +99,25 @@ test("a rule with a count only catches that many calls", { timeout: 120_000, ski
 		assert.equal(trap.read()[0].matched, 1);
 	} finally {
 		await vm.stop();
+	}
+});
+
+test("a policy baked into the snapshot is enforced by every fired machine", { timeout: 300_000, skip }, async () => {
+	const home = await mkdtemp(join(tmpdir(), "armory-policy-"));
+	const store = new ChunkStore(join(home, "store"));
+	const file = join(home, "policy.armory");
+	await snap({
+		out: file,
+		store,
+		kernel,
+		memory: 256,
+		rules: [{ nr: openat, path: "/etc/passwd", err: 13, count: 0 }],
+	});
+	assert.equal((await readHeader(file)).policy[0].err, 13, "the header does not carry the policy");
+	const result = await fire(file, { store, count: 2, command: "cat /etc/passwd; echo rc=$?" });
+	assert.equal(result.workerMode, true, "the machines should run in workers");
+	for (const run of result.runs) {
+		assert.match(run.stdout + run.stderr, /Permission denied/, `machine ${run.index} was not gated`);
+		assert.match(run.stdout, /rc=1/);
 	}
 });

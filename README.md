@@ -40,7 +40,7 @@ node src/cli.mjs trace --kernel kernels/kwtrace.wasm -- 'cat /etc/passwd'
 
 | Command | What it does |
 |---|---|
-| `snap` | Boot one machine, run `--setup`, freeze it into an artifact. `--trace` records its syscalls too; `--inline` keeps one self-contained file; `--base` writes a delta against an earlier artifact; `--memory MiB` sets the guest's memory (the size every restore will use). |
+| `snap` | Boot one machine, run `--setup`, freeze it into an artifact. `--trace` records its syscalls too; `--fail`/`--redirect` bake a policy into it; `--inline` keeps one self-contained file; `--base` writes a delta against an earlier artifact; `--memory MiB` sets the guest's memory (the size every restore will use). |
 | `fire FILE -n N -- CMD` | Restore N independent machines from `FILE` and run `CMD` in each, spread over `--workers N` worker threads (default: one per machine). Each machine sees its index as `$ARMORY_MACHINE`. `--json` for machine output. |
 | `show FILE` | Print the artifact header. `--trace` adds the syscall timeline summary; `--json` dumps everything. |
 | `demo` | snap + fire + a summary, with timings. |
@@ -141,6 +141,24 @@ node src/cli.mjs trace --kernel kernels/kwtrace.wasm \
   --redirect openat:/etc/passwd=/etc/group -- 'cat /etc/passwd'
 ```
 
+## Policies in the artifact
+
+`--fail` and `--redirect` also work on `snap`: the rules are written into the
+frozen machine before the snapshot, and the gate lives in the guest's memory,
+so every restore enforces it — no host, no worker, no daemon. Fire the artifact
+from Node or from the browser page and the policy is already there:
+
+```sh
+node src/cli.mjs snap --out locked.armory --kernel kernels/kwtrace.wasm \
+  --fail openat:/etc/passwd=EACCES
+node src/cli.mjs fire locked.armory -n 4 -- 'cat /etc/passwd'   # denied on every machine
+```
+
+`show` prints the rules. A redirect redirects the path in place, so the
+artifact's machines read the target instead. This is the part an eBPF/OCI
+policy would need a kernel, a verifier and root for; here it is 16 rules the
+host wrote into its own machine.
+
 ## In a browser
 
 ```sh
@@ -185,7 +203,8 @@ v0. Known limits:
   external input (stdin, the network) is not recorded yet.
 - the gate denies a syscall or redirects the path it names; it does not rewrite
   other arguments, and it cannot change a successful result yet (a shorter read,
-  a different timestamp).
+  a different timestamp). Rules are exact (syscall number, exact path, a count);
+  there are no path wildcards or prefixes.
 - a traced artifact records from after boot: the boot's own syscalls are not in
   it.
 

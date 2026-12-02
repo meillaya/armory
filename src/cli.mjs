@@ -10,7 +10,7 @@ import { readJournal, record, rewind } from "./journal.mjs";
 import { fire, show, snap } from "./rack.mjs";
 import { ChunkStore } from "./store.mjs";
 import { serve } from "./serve.mjs";
-import { errnoName } from "./trap.mjs";
+import { errnoName, parseRule } from "./trap.mjs";
 import { syscallName, traceCommand } from "./traced.mjs";
 
 const HELP = `armory — a rack of ready-to-fire Linux machines
@@ -18,6 +18,7 @@ const HELP = `armory — a rack of ready-to-fire Linux machines
 Usage:
   armory snap [--out FILE] [--distro none|alpine|debian] [--setup CMD]
               [--cpus N] [--memory MiB] [--note TEXT] [--trace] [--kernel FILE]
+              [--fail RULE] [--redirect RULE]
               [--inline | --base FILE] [--store DIR]
   armory fire FILE [-n COUNT] [--workers N] [--kernel FILE] [--store DIR]
                    [--json] -- COMMAND
@@ -54,6 +55,9 @@ trace, plus a checkpoint snapshot every N records (and one before and after
 the command). rewind restores the last checkpoint at or before --at and runs a
 command in that machine — the files, processes and clock of that moment.
 
+snap --fail/--redirect writes the rule into the frozen machine, so every fire
+of that artifact enforces it (it needs --kernel kernels/kwtrace.wasm).
+
 --fail RULE makes a syscall answer an error instead of running: RULE is
 SYSCALL[:PATH][=ERRNO], for example openat:/etc/passwd=EACCES, openat=ENOENT
 or *=EIO (ERRNO defaults to EACCES). --redirect RULE sends a path-naming call
@@ -77,7 +81,17 @@ function printRun(run) {
   if (text) console.log(text.split("\n").map((line) => `      ${line}`).join("\n"));
 }
 
+function printPolicy(policy) {
+  if (!policy?.length) return;
+  const lines = policy.map((rule) => {
+    const call = rule.nr === -1 ? "any" : syscallName(rule.nr);
+    return `${call}${rule.path ? ":" + rule.path : ""} -> ${rule.to ?? errnoName(rule.err)}`;
+  });
+  console.log(`  policy    ${lines.join(", ")}`);
+}
+
 async function cmdSnap(values) {
+  const rules = [...(values.fail ?? []), ...(values.redirect ?? [])].map((rule) => parseRule(rule));
   const result = await snap({
     out: values.out,
     distro: values.distro,
@@ -90,6 +104,7 @@ async function cmdSnap(values) {
     inline: values.inline,
     base: values.base,
     store: values.store ? new ChunkStore(values.store) : undefined,
+    rules,
   });
   const header = result.header;
   const size = await artifactSize(result.out);
@@ -111,6 +126,7 @@ async function cmdSnap(values) {
     console.log(`  trace     ${result.traceRecords} syscalls${header.traceDropped ? `, ${header.traceDropped} dropped` : ""}`);
   }
   if (header.setup) console.log(`  setup     ${header.setup}`);
+  printPolicy(header.policy);
 }
 
 async function cmdFire(values, positionals) {
@@ -178,6 +194,7 @@ async function cmdShow(values, positionals) {
   }
   if (header.setup) console.log(`  setup     ${header.setup}`);
   if (header.note) console.log(`  note      ${header.note}`);
+  printPolicy(header.policy);
   if (trace) printTraceSummary(trace);
   return 0;
 }

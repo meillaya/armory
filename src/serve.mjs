@@ -212,6 +212,7 @@ async function journalEntry({ id, dir }) {
 		created: journal.created ?? null,
 		command: journal.command ?? null,
 		kernel: { release: journal.kernel?.release ?? null, source: journal.kernel?.source ?? null },
+		kernelUrl: journal.kernel?.sha256 ? `/kernel/${journal.kernel.sha256}.wasm` : null,
 		distro: journal.distro ?? "none",
 		cpus: journal.cpus ?? null,
 		memory: journal.memory ?? null,
@@ -293,6 +294,14 @@ export async function serve({ target, port = 8080, host = "127.0.0.1", store, ke
 		if (extra) map.set(extra.sha, extra.path);
 		for (const { header } of await scan(root)) {
 			if (header.kernel?.sha256 && header.kernel.path) map.set(header.kernel.sha256, header.kernel.path);
+		}
+		// A journal's checkpoints are artifacts in its directory; their kernel is
+		// the one the journal recorded, and the page needs it to fire them.
+		for (const found of await journalDirs(rootDir)) {
+			try {
+				const { journal } = await readJournal(found.dir);
+				if (journal.kernel?.sha256 && journal.kernel.path) map.set(journal.kernel.sha256, journal.kernel.path);
+			} catch {}
 		}
 		return map;
 	};

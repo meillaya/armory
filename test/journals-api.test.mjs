@@ -96,6 +96,7 @@ test("serve lists journals, their traces and checkpoint snapshots", async () => 
 			"format",
 			"id",
 			"kernel",
+			"kernelUrl",
 			"memory",
 			"name",
 			"path",
@@ -109,6 +110,7 @@ test("serve lists journals, their traces and checkpoint snapshots", async () => 
 		assert.equal(entry.created, "2026-11-30T12:00:00.000Z");
 		assert.equal(entry.command, "echo hi");
 		assert.deepEqual(entry.kernel, { release: "test-kernel", source: "bundled" });
+		assert.equal(entry.kernelUrl, null, "a bundled-kernel journal has no kernel URL");
 		assert.equal(entry.distro, "none");
 		assert.equal(entry.cpus, 1);
 		assert.equal(entry.memory, 256);

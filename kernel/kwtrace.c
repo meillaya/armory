@@ -43,6 +43,19 @@ struct kw_trace kw_trace = {
 	.rings_off = offsetof(struct kw_trace, rings),
 };
 
+/* The user timespec a clock syscall writes, 0 for the others. */
+static u64 kw_clock_ts_arg(long nr, const struct pt_regs *regs)
+{
+	switch (nr) {
+	case __NR_clock_gettime:
+		return regs->user.x[1];
+	case __NR_gettimeofday:
+		return regs->user.x[0];
+	default:
+		return 0;
+	}
+}
+
 /* The path argument of the syscalls that name one, 0 for the others. */
 static u64 kw_trace_path_arg(long nr, const struct pt_regs *regs)
 {
@@ -135,6 +148,23 @@ bool kw_trap_syscall(struct pt_regs *regs, long nr)
 	char path[KW_TRAP_PATH];
 	u32 i;
 
+	if (READ_ONCE(kw_clock.mode) == KW_CLOCK_SERVE) {
+		u64 arg = kw_clock_ts_arg(nr, regs);
+		/* The tape holds wall-clock readings; monotonic calls run on it. */
+		bool wall = nr != __NR_clock_gettime || (long)regs->user.x[0] == 0;
+
+		if (arg && wall) {
+			u32 index = READ_ONCE(kw_clock.index);
+
+			if (index < READ_ONCE(kw_clock.count) &&
+			    !copy_to_user((void __user *)arg, &kw_clock.tape[index],
+					  sizeof(struct kw_clock_ts))) {
+				WRITE_ONCE(kw_clock.index, index + 1);
+				regs->user.x[0] = 0;
+				return true;
+			}
+		}
+	}
 	if (!READ_ONCE(kw_trap.on))
 		return false;
 	if (READ_ONCE(kw_trap.nr_rules) > KW_TRAP_RULES)
@@ -196,8 +226,14 @@ static void kw_trace_record(u8 kind, long nr, const struct pt_regs *regs,
 			rec->args[i] = regs->user.x[i];
 		kw_trace_name(rec->name, nr, regs);
 	} else {
+		u64 ts = kw_clock_ts_arg(nr, regs);
+
 		for (i = 0; i < 6; i++)
 			rec->args[i] = 0;
+		/* The value the clock syscall wrote, so a replay can serve it. */
+		if (ts && !copy_from_user(rec->name, (const void __user *)ts,
+					  sizeof(struct kw_clock_ts)))
+			rec->flags |= KW_TRACE_REC_TIMESPEC;
 	}
 	smp_store_release(&r->head, head + 1);
 }

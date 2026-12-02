@@ -40,6 +40,7 @@ const REC = {
 const FLAG_ON = 1;
 const FLAG_EXITS = 2;
 const KIND = { 1: "enter", 2: "exit" };
+const FLAG_TIMESPEC = 4;
 
 const decoder = new TextDecoder();
 const cstr = (dv, at, max) => {
@@ -128,16 +129,22 @@ export class TraceReader {
 	}
 
 	#record(dv, at, cpu) {
+		const flags = dv.getUint8(at + REC.flags);
+		const timespec =
+			flags & FLAG_TIMESPEC
+				? { sec: Number(dv.getBigInt64(at + REC.name, true)), nsec: Number(dv.getBigInt64(at + REC.name + 8, true)) }
+				: null;
 		return {
 			cpu,
 			kind: KIND[dv.getUint8(at + REC.kind)] ?? "?",
-			flags: dv.getUint8(at + REC.flags),
+			flags,
 			pid: dv.getUint32(at + REC.pid, true),
 			tgid: dv.getUint32(at + REC.tgid, true),
 			comm: cstr(dv, at + REC.comm, 16),
 			nr: Number(dv.getBigInt64(at + REC.nr, true)),
 			ret: Number(dv.getBigInt64(at + REC.ret, true)),
-			name: cstr(dv, at + REC.name, 128),
+			name: timespec ? "" : cstr(dv, at + REC.name, 128),
+			timespec,
 			args: Array.from({ length: 6 }, (_, i) => Number(dv.getBigInt64(at + REC.args + i * 8, true))),
 			ts: Number(dv.getBigUint64(at + REC.ts, true)),
 		};

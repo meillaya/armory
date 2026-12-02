@@ -32,7 +32,7 @@ Usage:
   armory rewind DIR [--list] [--at N] [--trace] [--fail RULE] [--redirect RULE]
                     [--json] [--kernel FILE] -- [COMMAND]
   armory replay DIR [--at N] [--trace] [--fail RULE] [--redirect RULE]
-                    [--no-compare] [--json] [--kernel FILE]
+                    [--exact-time] [--no-compare] [--json] [--kernel FILE]
   armory --help | --version
 
 snap freezes one real Linux kernel into a single .armory file. fire restores
@@ -63,7 +63,9 @@ of that artifact enforces it (it needs --kernel kernels/kwtrace.wasm).
 replay re-runs the command a journal recorded, from a checkpoint (the start by
 default), and compares the syscalls it makes with the recorded ones: how many
 match, and the first divergences. It is how a run is checked for determinism,
-and with --fail/--redirect it is a what-if run.
+and with --fail/--redirect it is a what-if run. --exact-time serves the wall
+clock values the recording saw, so a command that reads the clock replays
+exactly.
 
 --fail RULE makes a syscall answer an error instead of running: RULE is
 SYSCALL[:PATH][=ERRNO], for example openat:/etc/passwd=EACCES, openat=ENOENT
@@ -360,6 +362,7 @@ async function cmdReplay(values, positionals) {
 		fails: values.fail ?? [],
 		redirects: values.redirect ?? [],
 		compare: !values["no-compare"],
+		exactTime: values["exact-time"],
 		timeoutMs: Number(values.timeout),
 	});
 	const entry = result.checkpoint;
@@ -475,6 +478,7 @@ async function main() {
       fail: { type: "string", multiple: true },
       redirect: { type: "string", multiple: true },
       "no-compare": { type: "boolean", default: false },
+      "exact-time": { type: "boolean", default: false },
       at: { type: "string" },
       list: { type: "boolean", default: false },
       timeout: { type: "string", default: "600000" },

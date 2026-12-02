@@ -76,3 +76,16 @@ test("a journal replays to the same trace, and a rule makes it diverge", { timeo
 	assert.ok(diverged.trap[0].matched > 0);
 	assert.ok(diverged.match.matched / diverged.match.compared < 0.95, "the faulted replay did not diverge");
 });
+
+test("a replay sees the clock the recording saw", { timeout: 300_000, skip: process.env.ARMORY_CLOCK_KERNEL ? false : "set ARMORY_CLOCK_KERNEL to a kernel with the clock tape" }, async () => {
+	const clockKernel = process.env.ARMORY_CLOCK_KERNEL;
+	const home = await mkdtemp(join(tmpdir(), "armory-clock-replay-"));
+	const store = new ChunkStore(join(home, "store"));
+	const dir = join(home, "run");
+	const command = "date +%s%N > /tmp/t; cat /tmp/t";
+	await record(dir, { command, every: 1000, memory: 256, kernel: clockKernel, store, timeoutMs: 120_000 });
+	const { journal } = await readJournal(dir);
+	const again = await replay(dir, { at: 0, store, exactTime: true });
+	assert.ok(again.clock?.served > 0, `the replay did not serve a clock (${JSON.stringify(again.clock)})`);
+	assert.equal(again.result.stdout, journal.result.stdout, "the replayed command saw another time");
+});

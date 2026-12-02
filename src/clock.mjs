@@ -5,9 +5,11 @@
 //
 // Kernel side: arch/wasm/kernel/wasi.c reads kw_clock when kw_clock.mode is
 // set (kernel/kwtrace.h); the struct is the exported global `kw_clock`.
-export const CLOCK_VERSION = 1;
+export const CLOCK_VERSION = 2;
+export const CLOCK_TAPE = 16384;
 
-const HDR = { version: 0, mode: 4, monoNs: 8 };
+const HDR = { version: 0, mode: 4, index: 8, count: 12, monoNs: 16, tape: 24 };
+const TS = 16;
 
 function kernelOf(vm) {
 	const kernel = vm?.kernel ?? vm;
@@ -58,4 +60,28 @@ export function attachClock(vm) {
 			};
 		},
 	};
+}
+
+/**
+ * Serve the recorded clock: clock_gettime/gettimeofday calls take their
+ * timespecs from `timespecs` in order and are not run, so a replayed command
+ * sees the time it saw when it was recorded. The tape is finite (CLOCK_TAPE);
+ * when it is spent the kernel lets the call run on the host clock.
+ */
+export function serveClock(vm, timespecs) {
+	const kernel = kernelOf(vm);
+	const address = Number(kernel.exports.kw_clock.value);
+	check(kernel, address);
+	if (timespecs.length > CLOCK_TAPE) throw new Error(`clock: ${timespecs.length} timespecs, the tape holds ${CLOCK_TAPE}`);
+	const view = new DataView(kernel.memory.buffer);
+	view.setUint32(address + HDR.mode, 0, true);
+	view.setUint32(address + HDR.index, 0, true);
+	view.setUint32(address + HDR.count, timespecs.length, true);
+	timespecs.forEach((ts, index) => {
+		const at = address + HDR.tape + index * TS;
+		view.setBigInt64(at, BigInt(ts.sec), true);
+		view.setBigInt64(at + 8, BigInt(ts.nsec), true);
+	});
+	view.setUint32(address + HDR.mode, 2, true);
+	return { count: timespecs.length };
 }

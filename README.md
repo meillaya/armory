@@ -48,7 +48,7 @@ node src/cli.mjs trace --kernel kernels/kwtrace.wasm -- 'cat /etc/passwd'
 | `serve [ARTIFACT\|DIR]` | Put the rack in a browser tab: a local page that restores machines in Web Workers and caches snapshot chunks in OPFS. `--port`, `--host`, `--store`, `--kernel`. |
 | `record DIR -- CMD` | Run `CMD` on the traced kernel and write a journal: its syscall trace, plus a checkpoint snapshot every `--every` records, one before the command and one after it. `--max-checkpoints` (default 64) bounds how many are kept. |
 | `rewind DIR --at N -- CMD` | Restore the last checkpoint at or before record `N` and run `CMD` in that machine. `--list` prints the checkpoints, `--trace` the replay's syscalls, `--fail`/`--redirect` change a syscall. |
-| `replay DIR [--at N]` | Re-run the command the journal recorded from a checkpoint (the start by default) and compare its syscalls with the recorded ones. `--fail`/`--redirect` turn it into a what-if run. |
+| `replay DIR [--at N]` | Re-run the command the journal recorded from a checkpoint (the start by default) and compare its syscalls with the recorded ones. `--exact-time` serves the wall clock values the recording saw; `--fail`/`--redirect` turn it into a what-if run. |
 
 `--store DIR` (or `$ARMORY_STORE`) picks the chunk store; `--kernel FILE` picks
 the kernel (`kernels/kwtrace.wasm`, or `$ARMORY_KERNEL`, for the tapped one).
@@ -133,10 +133,11 @@ The comparison counts the command's own syscalls in order and ignores the exec
 session's (`kwtty`) and the shell's launcher events, which belong to the host
 rather than the program.
 
-The other half of exact replay is time: the kernel has a clock knob
-(`kw_clock`) that lets the host drive the guest's monotonic clock from the
-recording, so a replayed command sees the time it saw when it ran. Wiring it
-into the journal's checkpoints is the next step.
+The other half of exact replay is time: the kernel's `kw_clock` has a `serve`
+mode in which `clock_gettime(CLOCK_REALTIME)`/`gettimeofday` take their timespec
+from a tape the host fills from the recording, so a command that reads the wall
+clock replays exactly (`replay --exact-time`). Monotonic readings are not
+served: the exec session's differ between a run and a replay.
 
 A rewind can also make the replay take the other branch. `--fail` writes a rule
 the kernel checks on the syscall path: a matching call does not run, and returns
@@ -189,6 +190,9 @@ host wrote into its own machine.
 node src/cli.mjs serve .          # or: serve path/to/artifacts
 # armory serve: http://127.0.0.1:8080/
 ```
+
+`serve` also lists recorded runs (`/api/journals`: each journal's checkpoints,
+trace and checkpoint snapshots), which the page's run view uses.
 
 The page lists the artifacts that directory holds and fires machines in the tab:
 every machine is a Web Worker with its own kernel, so the restores and the guest

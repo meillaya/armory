@@ -37,6 +37,7 @@
 /* kw_trace_rec.flags */
 #define KW_TRACE_REC_RAN	1	/* the syscall ran (not skipped by a tracer or seccomp) */
 #define KW_TRACE_REC_REWRITTEN	2	/* the gate replaced the path this call names */
+#define KW_TRACE_REC_TIMESPEC	4	/* name holds the timespec a clock syscall wrote */
 
 struct kw_trace_rec {
 	u64 ts;			/* ktime_get_ns() at the record */
@@ -107,12 +108,24 @@ struct kw_trap {
  * from the recording's trace. The realtime clock keeps its boot offset (it is
  * only read at boot and the offset is in the snapshot).
  */
-#define KW_CLOCK_VERSION	1
+#define KW_CLOCK_VERSION	2
+#define KW_CLOCK_HOST		0	/* the wasi clock */
+#define KW_CLOCK_FIXED		1	/* mono_ns, for debugging */
+#define KW_CLOCK_SERVE		2	/* serve the tape to clock syscalls */
+#define KW_CLOCK_TAPE		16384	/* timespecs a replayed run can serve */
+
+struct kw_clock_ts {
+	s64 sec;
+	s64 nsec;
+};
 
 struct kw_clock {
 	u32 version;
-	u32 mode;		/* 0: the host (wasi) clock; 1: mono_ns */
+	u32 mode;
+	u32 index;		/* kernel: the next tape entry to serve */
+	u32 count;		/* host: entries in the tape */
 	u64 mono_ns;		/* the monotonic reading while mode is 1 */
+	struct kw_clock_ts tape[KW_CLOCK_TAPE];
 };
 
 struct pt_regs;

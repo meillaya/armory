@@ -90,13 +90,20 @@ turns it on last, so a running guest never sees a half-written rule.
 
 ## The clock
 
-`struct kw_clock` (exported as `kw_clock`, written by `src/clock.mjs`) lets the
-host drive the guest's monotonic clock: with `mode` set, the arch's monotonic
-reader (`arch/wasm/kernel/wasi.c`) returns `mono_ns` instead of the wasi clock.
-The realtime clock keeps its boot offset — it is read once at boot and that
-offset is in the snapshot — so moving the monotonic clock moves `date` with it.
-A replay writes the values from the recorded trace, so the guest sees the time
-it saw when it ran.
+`struct kw_clock` (exported as `kw_clock`, written by `src/clock.mjs`) has three
+modes. `host` (0) is the wasi clock. `fixed` (1) makes the arch's monotonic
+reader return `mono_ns`, for debugging — the realtime clock keeps its boot
+offset (read once at boot, and that offset is in the snapshot), so moving the
+monotonic clock moves `date` with it.
+
+`serve` (2) is what a replay uses for exact time: `clock_gettime(CLOCK_REALTIME)`
+and `gettimeofday` take their timespec from a tape (`KW_CLOCK_TAPE` entries)
+instead of running. The tap records the timespec each such call wrote in the
+record's `name` (`KW_TRACE_REC_TIMESPEC`), and the host builds the tape by
+pairing each clock call's timespec with the clock id from its enter record.
+Monotonic calls are not served: the exec session's readings differ between a
+run and a replay, and would consume the tape. When the tape is spent, the calls
+run on the host clock again.
 
 ## ABI
 

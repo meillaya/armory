@@ -24,6 +24,7 @@ import { readArtifact, writeArtifact } from "./artifact.mjs";
 import { ChunkStore, sha256 } from "./store.mjs";
 import { attachTrace } from "./trace.mjs";
 import { attachTrap } from "./trap.mjs";
+import { serveClock } from "./clock.mjs";
 
 export const JOURNAL_FORMAT = "armory/journal/1";
 export const JOURNAL_FILE = "journal.json";
@@ -273,6 +274,24 @@ export function checkpointAt(journal, at) {
 	return found;
 }
 
+/** The wall-clock timespecs a recorded run saw, in the order it saw them. */
+function clockTape(events) {
+	const pending = new Map();
+	const tape = [];
+	for (const event of events) {
+		if (event.kind === "enter" && (event.nr === 113 || event.nr === 169)) {
+			const stack = pending.get(event.pid) ?? [];
+			stack.push(event.nr === 113 ? Number(event.args[0]) : -1);
+			pending.set(event.pid, stack);
+		} else if (event.kind === "exit" && (event.nr === 113 || event.nr === 169) && event.timespec) {
+			const clockid = pending.get(event.pid)?.pop();
+			// CLOCK_REALTIME is 0; gettimeofday has no clockid (-1).
+			if (clockid === 0 || clockid === -1 || event.nr === 169) tape.push(event.timespec);
+		}
+	}
+	return tape;
+}
+
 function kernelFor(journal, override) {
 	const path = override ?? journal.kernel?.path;
 	if (!path) return undefined; // the SDK's bundled kernel
@@ -333,7 +352,7 @@ export async function rewind(dir, { at, command, kernel, store, timeoutMs = 300_
  * and compare the syscalls it makes with the recorded ones: the same machine,
  * the same command, and — for a deterministic one — the same trace.
  */
-export async function replay(dir, { at = 0, kernel, store, timeoutMs = 300_000, fails = [], redirects = [], compare = true } = {}) {
+export async function replay(dir, { at = 0, kernel, store, timeoutMs = 300_000, fails = [], redirects = [], compare = true, exactTime = false } = {}) {
 	const { journal } = await readJournal(dir);
 	const entry = checkpointAt(journal, at);
 	if (!entry) throw new Error(`${dir}: the journal has no checkpoints`);
@@ -347,6 +366,29 @@ export async function replay(dir, { at = 0, kernel, store, timeoutMs = 300_000, 
 	});
 	const rules = [...fails, ...redirects];
 	const trap = rules.length ? attachTrap(vm, rules) : null;
+
+	// The recorded trace from the checkpoint on: the clock tape (the timespecs
+	// the recorded run saw) and the reference for the comparison below.
+	let recorded = null;
+	if (journal.trace) {
+		const all = (await readFile(join(resolve(dir), journal.trace.file), "utf8"))
+			.split("\n")
+			.filter(Boolean)
+			.map((line) => JSON.parse(line));
+		recorded = all.slice(entry.events);
+	}
+	let clock = null;
+	if (recorded && exactTime) {
+		const times = clockTape(recorded);
+		if (times.length) {
+			try {
+				clock = { served: serveClock(vm, times).count };
+			} catch (error) {
+				clock = { served: 0, error: error?.message ?? String(error) };
+			}
+		}
+	}
+
 	const reader = attachTrace(vm);
 	const events = [];
 	const timer = setInterval(() => events.push(...reader.drain()), 5);
@@ -360,14 +402,9 @@ export async function replay(dir, { at = 0, kernel, store, timeoutMs = 300_000, 
 		await vm.stop();
 	}
 
-	// The recorded trace from the checkpoint on, and how the replay differs.
+	// How the replay differs from the recorded trace.
 	let match = null;
-	if (compare && journal.trace) {
-		const recorded = (await readFile(join(resolve(dir), journal.trace.file), "utf8"))
-			.split("\n")
-			.filter(Boolean)
-			.map((line) => JSON.parse(line))
-			.slice(entry.events);
+	if (compare && recorded) {
 		// The command's own syscalls, in order: the exec session's (kwtty) and
 		// the kernel's hotplug helper differ between a run and a replay, and an
 		// exit whose enter is before the checkpoint has no partner.
@@ -375,15 +412,36 @@ export async function replay(dir, { at = 0, kernel, store, timeoutMs = 300_000, 
 		const shape = (event) => `${event.nr}:${event.name ?? ""}:${event.comm}`;
 		const before = recorded.filter(keep);
 		const after = events.filter(keep);
-		let compared = 0;
-		let matched = 0;
-		const diverged = [];
-		for (let i = 0; i < Math.min(before.length, after.length); i++) {
-			compared++;
-			if (shape(before[i]) === shape(after[i])) matched++;
-			else if (diverged.length < 10) diverged.push({ at: i, expected: shape(before[i]), actual: shape(after[i]) });
+
+		// The replay's reader attaches a moment after the restore, so its trace
+		// can start a few calls earlier or later than the checkpoint's. Try the
+		// small shifts and compare at the best one; report it.
+		let best = { offset: 0, compared: 0, matched: 0 };
+		for (let offset = -16; offset <= 16; offset++) {
+			let compared = 0;
+			let matched = 0;
+			for (let i = 0; i < before.length; i++) {
+				const j = i + offset;
+				if (j < 0 || j >= after.length) continue;
+				compared++;
+				if (shape(before[i]) === shape(after[j])) matched++;
+			}
+			if (compared && matched > best.matched) best = { offset, compared, matched };
 		}
-		match = { compared, matched, recorded: before.length, replayed: after.length, diverged };
+		const diverged = [];
+		for (let i = 0; i < before.length && diverged.length < 10; i++) {
+			const j = i + best.offset;
+			if (j < 0 || j >= after.length) continue;
+			if (shape(before[i]) !== shape(after[j])) diverged.push({ at: i, expected: shape(before[i]), actual: shape(after[j]) });
+		}
+		match = {
+			compared: best.compared,
+			matched: best.matched,
+			offset: best.offset,
+			recorded: before.length,
+			replayed: after.length,
+			diverged,
+		};
 	}
-	return { checkpoint: entry, journal, result, events, match, trap: trap?.read() ?? null };
+	return { checkpoint: entry, journal, result, events, match, trap: trap?.read() ?? null, clock };
 }

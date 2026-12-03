@@ -15,6 +15,26 @@ host's network. armory's own thing is what it does with that machine: record
 what it did, replay and rewind it, run one checkpoint as many machines, and
 enforce what it may do.
 
+## Boot a machine
+
+`armory boot` is the whole unkernel experience: a real Linux (Alpine by
+default, Debian with `--distro debian`, or the busybox base shell with
+`--distro none`) with your terminal as its console, your host's network behind
+it, and your host's directories mounted into it.
+
+```sh
+node src/cli.mjs boot                          # Alpine, interactive; Ctrl-] leaves
+node src/cli.mjs boot --distro debian --memory 2048
+node src/cli.mjs boot --mount .:/work          # this directory at /work in the guest
+node src/cli.mjs boot --mount .:/work:ro       # read-only
+node src/cli.mjs boot --no-net                 # without the host's network
+node src/cli.mjs boot --input 'uname -a'       # scripted: type it, print the output
+```
+
+The machine is the same kernel the rest of armory runs on, so `record --distro
+alpine`, `snap --distro alpine`, `trace` and the page act on the same guest
+you can boot by hand.
+
 ## Quick start
 
 ```sh

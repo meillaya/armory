@@ -6,7 +6,10 @@
 // kernel's console is the terminal (vm.write for input, onOutput for output),
 // raw mode, and Ctrl-] to leave. The scripted path writes input after a delay,
 // collects the output and stops, for tests and demos.
-import { createKernel, fetchDistro } from "unkernel";
+import { stat } from "node:fs/promises";
+import { resolve } from "node:path";
+
+import { createKernel, directBackend, fetchDistro, NetStack, nodeFs } from "unkernel";
 
 const CTRL_BRACKET = 29;
 const encoder = new TextEncoder();
@@ -23,6 +26,8 @@ export async function boot({
 	memory = 1024,
 	cpus = 1,
 	kernel = null,
+	mounts = [],
+	net = true,
 	input = null,
 	settleMs = 1200,
 	runMs = 1500,
@@ -30,6 +35,16 @@ export async function boot({
 	onOutput = null,
 } = {}) {
 	const image = distro && distro !== "none" ? await fetchDistro(distro) : undefined;
+	const served = {};
+	for (const spec of mounts) {
+		const match = /^(.+?):(\/[^:]*)(?::(ro|rw))?$/.exec(spec);
+		if (!match) throw new Error(`--mount HOSTDIR:GUESTPATH[:ro], not ${JSON.stringify(spec)}`);
+		const dir = resolve(match[1]);
+		const info = await stat(dir).catch(() => null);
+		if (!info?.isDirectory()) throw new Error(`--mount: ${dir} is not a directory`);
+		served[match[2]] = { fs: nodeFs(dir), readOnly: match[3] === "ro" };
+	}
+	const netStack = net ? new NetStack({ backend: directBackend(), hostLoopback: true }) : undefined;
 	const started = performance.now();
 	const chunks = [];
 	const vm = await createKernel({
@@ -38,6 +53,8 @@ export async function boot({
 		consoleSize: { cols: 80, rows: 24 },
 		...(image ? { distro: image } : {}),
 		...(kernel ? { kernel } : {}),
+		...(Object.keys(served).length ? { mounts: served } : {}),
+		...(netStack ? { net: netStack } : {}),
 		onOutput: (bytes) => {
 			chunks.push(Buffer.from(bytes));
 			if (onOutput) onOutput(bytes);

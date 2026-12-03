@@ -28,8 +28,13 @@ node src/cli.mjs boot --distro debian --memory 2048
 node src/cli.mjs boot --mount .:/work          # this directory at /work in the guest
 node src/cli.mjs boot --mount .:/work:ro       # read-only
 node src/cli.mjs boot --no-net                 # without the host's network
+node src/cli.mjs boot --data data.img          # a persistent /data, created on first use
 node src/cli.mjs boot --input 'uname -a'       # scripted: type it, print the output
 ```
+
+`--data FILE` attaches the persistent data disk: created sparse from the
+kernel's bundled template on first use, mounted at `/data`, and kept between
+boots, as unkernel does.
 
 The machine is the same kernel the rest of armory runs on, so `record --distro
 alpine`, `snap --distro alpine`, `trace` and the page act on the same guest

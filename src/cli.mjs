@@ -30,7 +30,8 @@ Usage:
                [--redirect RULE] [--policy FILE] [--json] -- COMMAND
   armory policy DIR [--out FILE] [--json]
   armory boot [--distro alpine|debian|none] [--memory MiB] [--kernel FILE]
-              [--mount HOSTDIR:GUESTPATH[:ro]] [--no-net] [--input TEXT]
+              [--mount HOSTDIR:GUESTPATH[:ro]] [--data FILE] [--no-net]
+              [--input TEXT]
   armory serve [ARTIFACT|DIR] [--port N] [--host HOST] [--store DIR] [--kernel FILE]
   armory record DIR [--every N] [--max-checkpoints N] [--memory MiB] [--cpus N]
                     [--setup CMD] [--kernel FILE] [--distro NAME] [--store DIR] -- COMMAND
@@ -332,6 +333,7 @@ async function cmdBoot(values) {
 			memory: Number(values.memory),
 			kernel: values.kernel,
 			mounts: values.mount ?? [],
+			data: values.data,
 			net: !values["no-net"],
 			input: typed,
 		});
@@ -343,6 +345,7 @@ async function cmdBoot(values) {
 		memory: Number(values.memory),
 		kernel: values.kernel,
 		mounts: values.mount ?? [],
+		data: values.data,
 		net: !values["no-net"],
 		timeoutMs: Number(values.timeout) * 1000,
 	});
@@ -575,6 +578,7 @@ async function main() {
       input: { type: "string" },
       mount: { type: "string", multiple: true },
       "no-net": { type: "boolean", default: false },
+      data: { type: "string" },
       setup: { type: "string" },
       cpus: { type: "string", default: "1" },
       note: { type: "string" },

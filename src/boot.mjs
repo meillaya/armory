@@ -6,10 +6,23 @@
 // kernel's console is the terminal (vm.write for input, onOutput for output),
 // raw mode, and Ctrl-] to leave. The scripted path writes input after a delay,
 // collects the output and stops, for tests and demos.
-import { stat } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { resolve } from "node:path";
 
-import { createKernel, directBackend, fetchDistro, NetStack, nodeFs } from "unkernel";
+import {
+	bundledBoot,
+	createImageFromKwsparse,
+	createKernel,
+	directBackend,
+	fetchDistro,
+	NetStack,
+	nodeFs,
+	openDisk,
+} from "unkernel";
+
+const require = createRequire(import.meta.url);
 
 const CTRL_BRACKET = 29;
 const encoder = new TextEncoder();
@@ -27,6 +40,7 @@ export async function boot({
 	cpus = 1,
 	kernel = null,
 	mounts = [],
+	data = null,
 	net = true,
 	input = null,
 	settleMs = 1200,
@@ -44,6 +58,19 @@ export async function boot({
 		if (!info?.isDirectory()) throw new Error(`--mount: ${dir} is not a directory`);
 		served[match[2]] = { fs: nodeFs(dir), readOnly: match[3] === "ro" };
 	}
+	// A persistent data disk, as unkernel's --data: created sparse from the
+	// kernel's bundled template on first use, then attached at /data.
+	let dataDisk = null;
+	if (data) {
+		const file = resolve(data);
+		if (!existsSync(file)) {
+			const kernelPath = kernel ?? require.resolve("unkernel/unkernel.wasm");
+			const template = bundledBoot(await WebAssembly.compile(await readFile(kernelPath))).datadisk;
+			if (!template) throw new Error("--data: this kernel carries no data disk template");
+			await createImageFromKwsparse(file, template);
+		}
+		dataDisk = await openDisk(file, { snapshot: false, readOnly: false });
+	}
 	const netStack = net ? new NetStack({ backend: directBackend(), hostLoopback: true }) : undefined;
 	const started = performance.now();
 	const chunks = [];
@@ -54,6 +81,7 @@ export async function boot({
 		...(image ? { distro: image } : {}),
 		...(kernel ? { kernel } : {}),
 		...(Object.keys(served).length ? { mounts: served } : {}),
+		...(dataDisk ? { disks: [dataDisk] } : {}),
 		...(netStack ? { net: netStack } : {}),
 		onOutput: (bytes) => {
 			chunks.push(Buffer.from(bytes));

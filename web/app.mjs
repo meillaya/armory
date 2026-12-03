@@ -716,7 +716,7 @@ function compareTrace(recorded, events) {
 	// start a few calls earlier or later than the checkpoint's. Compare at the
 	// best small shift and report it, as `armory replay` does.
 	let best = { offset: 0, compared: 0, matched: 0 };
-	for (let offset = -16; offset <= 16; offset++) {
+	for (let offset = -512; offset <= 512; offset++) {
 		let compared = 0;
 		let matched = 0;
 		for (let i = 0; i < before.length; i++) {

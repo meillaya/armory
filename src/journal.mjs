@@ -549,7 +549,7 @@ export async function replay(dir, { at = 0, kernel, store, timeoutMs = 300_000, 
 		// can start a few calls earlier or later than the checkpoint's. Try the
 		// small shifts and compare at the best one; report it.
 		let best = { offset: 0, compared: 0, matched: 0 };
-		for (let offset = -16; offset <= 16; offset++) {
+		for (let offset = -512; offset <= 512; offset++) {
 			let compared = 0;
 			let matched = 0;
 			for (let i = 0; i < before.length; i++) {

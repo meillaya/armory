@@ -224,6 +224,7 @@ async function journalEntry({ id, dir }) {
 			guestMs: checkpoint.guestMs ?? 0,
 			artifact: checkpoint.artifact ?? null,
 			bytes: checkpoint.bytes ?? 0,
+			...(checkpoint.break ? { break: checkpoint.break } : {}),
 		})),
 		trace: {
 			records: journal.trace?.records ?? 0,

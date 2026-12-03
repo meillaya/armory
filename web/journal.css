@@ -586,3 +586,34 @@ body.journal.no-trace {
 		vertical-align: 1px;
 	}
 }
+
+/* ── break checkpoints ───────────────────────────────────────────────────── */
+
+/* a checkpoint the run took because a syscall matched --break: a small diamond
+   on the spine, left of the tick; the rule is named in the facts and the row */
+.cp.brk .tick::before {
+	content: "";
+	position: absolute;
+	left: -8px;
+	top: 3.5px;
+	width: 4px;
+	height: 4px;
+	background: var(--dim);
+	transform: rotate(45deg);
+}
+
+.cp.brk.sel .tick::before {
+	left: -5px;
+	top: 12px;
+	background: var(--accent);
+}
+
+.cp-facts .brk .k {
+	margin-right: 5px;
+	color: var(--dimmer);
+}
+
+.cp-facts .brk b {
+	font-weight: 400;
+	color: var(--ink);
+}

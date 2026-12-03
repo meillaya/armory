@@ -423,10 +423,11 @@ function renderCheckpoints() {
 			node(
 				"button",
 				{
-					class: `cp${cp.index === selected ? " sel" : ""}${close ? " alt" : ""}`,
+					class: `cp${cp.index === selected ? " sel" : ""}${close ? " alt" : ""}${cp.break ? " brk" : ""}`,
 					style: `left:${(cp.events / total) * 100}%`,
 					"data-cp": String(cp.index),
-					"aria-label": `checkpoint ${cp.index}, ${NUM(cp.events)} records`,
+					title: cp.break ? `break ${cp.break}` : "",
+					"aria-label": `checkpoint ${cp.index}, ${NUM(cp.events)} records${cp.break ? `, break ${cp.break}` : ""}`,
 					onclick: () => selectCheckpoint(cp.index),
 				},
 				node("span", { class: "lab", text: `#${cp.index}` }),
@@ -465,6 +466,17 @@ function renderCheckpoints() {
 					node("span", { text: `guest ${guestLabel(cp.guestMs)}` }),
 					node("span", { class: "d", text: "·" }),
 					node("span", { text: fmt.bytes(cp.bytes) }),
+					...(cp.break
+						? [
+								node("span", { class: "d", text: "·" }),
+								node(
+									"span",
+									{ class: "brk" },
+									node("span", { class: "k", text: "break" }),
+									node("b", { text: cp.break }),
+								),
+							]
+						: []),
 					node("span", { class: "d", text: "·" }),
 					node("span", { class: "dim", text: cp.artifact ?? "" }),
 				),
@@ -527,6 +539,7 @@ async function selectJournal(id, { silent = false } = {}) {
 		);
 	else chips.push(node("span", { class: "chip", text: "no result" }));
 	$("detail-chips").replaceChildren(...chips);
+	const breaks = [...new Set(journal.checkpoints.map((checkpoint) => checkpoint.break).filter(Boolean))];
 	const facts = [
 		[
 			"kernel",
@@ -535,6 +548,7 @@ async function selectJournal(id, { silent = false } = {}) {
 		["memory", journal.memory ? `${journal.memory} MiB · ${journal.cpus ?? 1} cpu` : "?"],
 		["created", journal.created ? new Date(journal.created).toLocaleString() : "?"],
 		["events", `${NUM(journal.events)} records${journal.dropped ? ` · ${NUM(journal.dropped)} dropped` : ""}`],
+		...(breaks.length ? [["breaks", breaks.join(", ")]] : []),
 		[
 			"trace",
 			journal.trace?.records ? `${NUM(journal.trace.records)} records · ${fmt.bytes(journal.trace.bytes)}` : "none",
@@ -643,6 +657,7 @@ async function fireCheckpoint() {
 			],
 			["memory", journal.memory ? `${journal.memory} MiB · ${journal.cpus ?? 1} cpu` : "?"],
 			["checkpoint", `#${checkpoint.index} · ${NUM(checkpoint.events)} records`],
+			...(checkpoint.break ? [["break", checkpoint.break]] : []),
 			["guest", guestLabel(checkpoint.guestMs)],
 			["snapshot", fmt.bytes(checkpoint.bytes)],
 			["command", "recorded · read-only"],
@@ -854,7 +869,10 @@ function renderReplay() {
 			),
 			node("span", {
 				class: "dim",
-				text: `recorded ${NUM(match.recorded)} · replayed ${NUM(match.replayed)} · exit ${exit} · ${seconds}${ok ? " · no divergences" : ""}`,
+				text:
+					`recorded ${NUM(match.recorded)} · replayed ${NUM(match.replayed)}` +
+					`${match.offset ? ` · aligned ${match.offset > 0 ? "+" : ""}${match.offset}` : ""}` +
+					` · exit ${exit} · ${seconds}${ok && match.recorded === match.replayed ? " · no divergences" : ""}`,
 			}),
 		),
 	);

@@ -21,6 +21,7 @@
 #include <linux/stddef.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
+#include <asm/park.h>
 #include <asm/ptrace.h>
 #include <asm/unistd.h>
 #include <asm/kwtrace.h>
@@ -181,6 +182,13 @@ bool kw_trap_syscall(struct pt_regs *regs, long nr)
 		if (rule->count && READ_ONCE(rule->matched) >= rule->count)
 			continue;
 		WRITE_ONCE(rule->matched, rule->matched + 1);
+		/*
+		 * A break: ask for a park cycle now. The task finishes the call,
+		 * parks at the next park point, and the host's armed snapshot is
+		 * taken there, a handful of instructions after the match.
+		 */
+		if (READ_ONCE(kw_trap.flags) & KW_TRAP_PARK)
+			kw_park_request_snapshot();
 		if (rule->to[0]) {
 			error = kw_trap_rewrite(nr, regs, rule->to, path);
 			if (error) {
@@ -196,7 +204,7 @@ bool kw_trap_syscall(struct pt_regs *regs, long nr)
 		regs->user.x[0] = -(long)rule->err;
 		return true;
 	}
-	if (READ_ONCE(kw_trap.deny_unlisted)) {
+	if (READ_ONCE(kw_trap.flags) & KW_TRAP_DENY_UNLISTED) {
 		regs->user.x[0] = -EPERM;
 		return true;
 	}

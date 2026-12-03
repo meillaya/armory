@@ -7,10 +7,12 @@
 // the trace shows as a record with KW_TRACE_REC_RAN clear.
 import { SYSCALLS } from "./syscalls.mjs";
 
-export const TRAP_VERSION = 3;
+export const TRAP_VERSION = 4;
 export const TRAP_RULES = 16;
 
-const HDR = { version: 0, on: 4, nrRules: 8, denyUnlisted: 12, rules: 16 };
+const HDR = { version: 0, on: 4, nrRules: 8, flags: 12, rules: 16 };
+const FLAG_DENY_UNLISTED = 1;
+const FLAG_PARK = 2;
 const RULE = { nr: 0, count: 4, err: 8, matched: 12, path: 16, to: 144 };
 const RULE_SIZE = RULE.to + 128;
 
@@ -85,7 +87,7 @@ export function parseRule(text, { err = ERRNO.EACCES, count = 0 } = {}) {
  * Write the rules into a booted kernel's struct kw_trap (the kw_trap global the
  * linker exports). Returns a reader for how many calls each rule caught.
  */
-export function attachTrap(vm, rules, { denyUnlisted = false } = {}) {
+export function attachTrap(vm, rules, { denyUnlisted = false, park = false } = {}) {
 	const kernel = vm?.kernel ?? vm;
 	const memory = kernel?.memory;
 	const exported = kernel?.exports?.kw_trap;
@@ -103,7 +105,7 @@ export function attachTrap(vm, rules, { denyUnlisted = false } = {}) {
 	// half-written rule.
 	view.setUint32(address + HDR.on, 0, true);
 	view.setUint32(address + HDR.nrRules, list.length, true);
-	view.setUint32(address + HDR.denyUnlisted, denyUnlisted ? 1 : 0, true);
+	view.setUint32(address + HDR.flags, (denyUnlisted ? FLAG_DENY_UNLISTED : 0) | (park ? FLAG_PARK : 0), true);
 	list.forEach((rule, index) => {
 		const at = address + HDR.rules + index * RULE_SIZE;
 		view.setInt32(at + RULE.nr, rule.nr, true);

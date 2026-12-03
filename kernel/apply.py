@@ -245,6 +245,48 @@ edit(
     "asyncify exports",
 )
 
+# A breakpoint asks for a snapshot cycle from the syscall gate (kwtrace.c). The
+# host arms the snapshot but clears the IRQ, so the park must know a snapshot is
+# wanted: set the request flag the IRQ handler would have set.
+edit(
+    tree / "arch/wasm/include/asm/park.h",
+    "void kw_park_request(void);\n",
+    "void kw_park_request(void);\n"
+    "/* The gate's breakpoint: request a cycle that takes a snapshot. */\n"
+    "void kw_park_request_snapshot(void);\n",
+    "kw_park_request_snapshot",
+    "park.h breakpoint request",
+)
+edit(
+    tree / "arch/wasm/kernel/park.c",
+    """void kw_park_request(void)
+{
+\tatomic_inc(&kw_park_req);
+\twake_up(&kw_park_wait);
+}
+""",
+    """void kw_park_request(void)
+{
+\tatomic_inc(&kw_park_req);
+\twake_up(&kw_park_wait);
+}
+
+/*
+ * The syscall gate's breakpoint: a snapshot cycle started by the kernel. The
+ * host has the snapshot waiter armed (it cleared WASM_IRQ_SNAPSHOT so the guest
+ * would not park early), so the cycle must take the snapshot, as the IRQ
+ * handler's request does.
+ */
+void kw_park_request_snapshot(void)
+{
+\tWRITE_ONCE(kw_park_snap_req, 1);
+\tkw_park_request();
+}
+""",
+    "kw_park_request_snapshot(void)",
+    "park.c breakpoint request",
+)
+
 # CONFIG_SMP: the generic header's prototype of arch_exit_to_user_mode_schedule
 # expands through the arch's macro after the arch header declared the function
 # non-static. The prototype is only for the schedule() fallback.

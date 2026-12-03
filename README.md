@@ -120,10 +120,15 @@ node src/cli.mjs record run --break openat:/etc/passwd --kernel kernels/kwtrace.
 # journal.json: checkpoints[1].break = "openat:/etc/passwd"
 ```
 
-The host sees the matching record in the trace ring and asks for a snapshot at
-once; the kernel parks at its next consistent point, so the checkpoint lands a
-few calls after the match (the trace records how many), and its entry carries
-the rule that took it. The page shows the marked checkpoint on the timeline.
+The gate asks the kernel for a park cycle itself (a matching rule with the
+`KW_TRAP_PARK` flag), and the host has the snapshot waiter armed with the
+snapshot request bit cleared, so the guest keeps running until the call
+matches. The checkpoint is taken at the park cycle's consistent point, right
+after that call (the trace and the checkpoint's record count say exactly
+where), and its entry carries the rule that took it. An older kernel without
+the park flag falls back to watching the trace, where the checkpoint lands
+wherever the host last drained. The page shows the marked checkpoint on the
+timeline.
 
 Snapshots are taken while the command runs: the kernel yields to the host every
 20 ms, and the host checkpoints when the interval has passed. The trace rings

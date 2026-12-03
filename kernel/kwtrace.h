@@ -81,9 +81,14 @@ struct kw_trace {
  * host chose, without the call itself running (the trap record says so), which
  * is what makes a replayed run diverge on purpose.
  */
-#define KW_TRAP_VERSION		3
+#define KW_TRAP_VERSION		4
 #define KW_TRAP_RULES		16
 #define KW_TRAP_PATH		KW_TRACE_PATH
+
+/* kw_trap.flags: a call no rule allows is denied, and/or a match parks the
+ * machine for the host's armed snapshot (the breakpoint). */
+#define KW_TRAP_DENY_UNLISTED	1u
+#define KW_TRAP_PARK		2u
 
 struct kw_trap_rule {
 	s32 nr;			/* -1: every syscall */
@@ -98,7 +103,7 @@ struct kw_trap {
 	u32 version;
 	u32 on;			/* host: 1 = check the rules */
 	u32 nr_rules;
-	u32 deny_unlisted;	/* host: 1 = a call no rule allows is denied */
+	u32 flags;		/* host: KW_TRAP_DENY_UNLISTED, KW_TRAP_PARK */
 	struct kw_trap_rule rules[KW_TRAP_RULES];
 };
 

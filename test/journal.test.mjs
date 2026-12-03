@@ -111,4 +111,9 @@ test("a break takes a checkpoint at the matching syscall", { timeout: 300_000, s
 	const at = trace.findIndex((event) => event.kind === "enter" && event.name === "/etc/passwd");
 	assert.ok(at >= 0, "the trace does not contain the openat");
 	assert.ok(note.events > at, `the break checkpoint is at record ${note.events}, before the match at ${at}`);
+	// The gate asks for the park itself, so the snapshot is taken by the park
+	// cycle rather than wherever the host last noticed the trace. Other tasks
+	// run before the cycle's consistent point, so the distance grows with the
+	// load (well under the old timer's reach, and the break is still marked).
+	assert.ok(note.events - at <= 128, `the break checkpoint is ${note.events - at} records past the match`);
 });

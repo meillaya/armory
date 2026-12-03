@@ -27,6 +27,21 @@ import { attachTrap, parseRule } from "./trap.mjs";
 import { serveClock } from "./clock.mjs";
 
 export const JOURNAL_FORMAT = "armory/journal/1";
+
+/** WASM_IRQ_SNAPSHOT (the kernel's asm/irq.h and the host SDK agree). */
+const IRQ_SNAPSHOT = 8;
+
+/**
+ * Arm a snapshot without asking the guest to park: `snapshot()` raises
+ * WASM_IRQ_SNAPSHOT, which would park the machine at its next poll. Clear that
+ * bit in the same tick, before the guest runs again; the waiter stays armed and
+ * resolves when the kernel parks for its own reason (the gate's break rule).
+ */
+export function armSnapshot(vm, options) {
+	const pending = vm.snapshot(options);
+	vm.kernel.clearIrqBits(1 << IRQ_SNAPSHOT);
+	return pending;
+}
 export const JOURNAL_FILE = "journal.json";
 
 const exists = async (path) => {
@@ -94,10 +109,22 @@ export async function record(
 		throw new Error(`record needs the traced kernel: ${error?.message ?? error}`);
 	}
 
-	// A break takes one checkpoint the moment its syscall shows up in the
-	// trace. The machine parks at the next snapshot point, so the checkpoint is
-	// a few calls after the match, which the trace records.
-	const breakRules = breaks.map((text) => ({ text, ...parseRule(text) }));
+	// A break takes one checkpoint at its syscall. With the v4 gate the kernel
+	// parks the machine itself, so the host arms a snapshot waiter (the IRQ
+	// cleared) and the checkpoint lands a few instructions after the call. One
+	// break and an older kernel fall back to watching the trace, where the
+	// checkpoint is a few calls after the match.
+	let parkMode = false;
+	if (breaks.length === 1) {
+		try {
+			attachTrap(vm, [parseRule(breaks[0], { err: 0, count: 1 })], { park: true });
+			parkMode = true;
+		} catch {
+			parkMode = false;
+		}
+	}
+	const monitorBreaks = parkMode ? [] : breaks;
+	const breakRules = monitorBreaks.map((text) => ({ text, ...parseRule(text) }));
 	const breakQueue = [];
 	const fired = new Set();
 
@@ -172,7 +199,7 @@ export async function record(
 				});
 			return;
 		}
-		if (total - lastEvents < every) return;
+		if (parkMode || total - lastEvents < every) return;
 		if (nextIndex >= maxCheckpoints - 1) {
 			// One slot is kept for the state after the command.
 			if (!limited) {
@@ -196,6 +223,40 @@ export async function record(
 
 	let result = null;
 	let error = null;
+	let breakTaken = false;
+	let armed = null;
+	if (parkMode) {
+		try {
+			armed = armSnapshot(vm, {
+			dropCaches: false,
+			commit: (snapshot) => {
+				drain();
+				const encoded = encodeSnapshot(snapshot);
+				const index = nextIndex++;
+				const file = join(snapdir, `${String(index).padStart(3, "0")}.snap`);
+				checkpoints.push({
+					index,
+					events: total,
+					guestMs: Math.round(snapshot.monotonicMs),
+					raw: file,
+					bytes: encoded.length,
+					break: breaks[0],
+				});
+				writes = writes
+					.then(() => writeFile(file, encoded))
+					.catch((failure) => failures.push(`writing break checkpoint ${index}: ${failure?.message ?? failure}`));
+				breakTaken = true;
+			},
+				hold: () => "continue",
+			}).catch(() => {});
+		} catch {
+			// No armed snapshot: keep the rules but let the trace monitor take
+			// the checkpoint (it does not need the park flag).
+			attachTrap(vm, [parseRule(breaks[0], { err: 0 })]);
+			parkMode = false;
+			armed = null;
+		}
+	}
 	try {
 		result = await vm.exec("sh", ["-c", command], { timeout: timeoutMs });
 	} catch (failure) {
@@ -204,6 +265,7 @@ export async function record(
 
 	stopping = true;
 	clearInterval(timer);
+	if (armed && !breakTaken) vm.kernel.snapshotWaiter = null;
 	const rest = drain();
 	for (let i = 0; i < breakRules.length; i++) {
 		if (fired.has(i)) continue;

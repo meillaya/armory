@@ -566,6 +566,20 @@ export async function replay(dir, { at = 0, kernel, store, timeoutMs = 300_000, 
 			if (j < 0 || j >= after.length) continue;
 			if (shape(before[i]) !== shape(after[j])) diverged.push({ at: i, expected: shape(before[i]), actual: shape(after[j]) });
 		}
+		// The order of a task's syscalls can shift between a run and a replay on
+		// an SMP kernel (signals, timers), so also compare the calls as a
+		// multiset: the same calls, in whatever order the scheduler ran them.
+		const counts = new Map();
+		for (const event of before) counts.set(shape(event), (counts.get(shape(event)) ?? 0) + 1);
+		let shapeMatched = 0;
+		for (const event of after) {
+			const key = shape(event);
+			const count = counts.get(key) ?? 0;
+			if (count > 0) {
+				shapeMatched++;
+				counts.set(key, count - 1);
+			}
+		}
 		match = {
 			compared: best.compared,
 			matched: best.matched,
@@ -573,6 +587,11 @@ export async function replay(dir, { at = 0, kernel, store, timeoutMs = 300_000, 
 			recorded: before.length,
 			replayed: after.length,
 			diverged,
+			shape: {
+				compared: Math.max(before.length, after.length),
+				matched: shapeMatched,
+				ratio: before.length || after.length ? shapeMatched / Math.max(before.length, after.length) : 1,
+			},
 		};
 	}
 	return { checkpoint: entry, journal, result, events, match, trap: trap?.read() ?? null, clock };

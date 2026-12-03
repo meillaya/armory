@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { artifactSize } from "./artifact.mjs";
+import { boot } from "./boot.mjs";
 import { cluster, readJournal, record, replay, rewind } from "./journal.mjs";
 import { derivePolicy, formatRule, parsePolicy, policyRules } from "./policy.mjs";
 import { fire, show, snap } from "./rack.mjs";
@@ -28,6 +29,8 @@ Usage:
   armory trace [--kernel FILE] [--cpus N] [--only-nr N] [--max N] [--fail RULE]
                [--redirect RULE] [--policy FILE] [--json] -- COMMAND
   armory policy DIR [--out FILE] [--json]
+  armory boot [--distro alpine|debian|none] [--memory MiB] [--kernel FILE]
+              [--input TEXT]
   armory serve [ARTIFACT|DIR] [--port N] [--host HOST] [--store DIR] [--kernel FILE]
   armory record DIR [--every N] [--max-checkpoints N] [--memory MiB] [--cpus N]
                     [--setup CMD] [--kernel FILE] [--distro NAME] [--store DIR] -- COMMAND
@@ -60,8 +63,10 @@ trace, plus a checkpoint snapshot every N records (and one before and after
 the command). rewind restores the last checkpoint at or before --at and runs a
 command in that machine — the files, processes and clock of that moment.
 
-snap --fail/--redirect writes the rule into the frozen machine, so every fire
-of that artifact enforces it (it needs --kernel kernels/kwtrace.wasm).
+boot puts a whole machine in front of you: a distro (Alpine by default) on the
+traced kernel, its console on this terminal, Ctrl-] to leave. --input scripts
+it: the text is typed at the prompt and the output printed. The base shell is
+--distro none. record, snap, trace and cluster then run on the same kernel.
 
 policy derives the syscalls and paths a recorded run used and writes them as
 allow rules. snap --policy FILE bakes that allowlist into the artifact: every
@@ -112,7 +117,7 @@ async function cmdSnap(values) {
   const policy = values.policy ? parsePolicy(await readFile(values.policy, "utf8")) : null;
   const result = await snap({
     out: values.out,
-    distro: values.distro,
+    distro: values.distro ?? "none",
     setup: values.setup,
     cpus: Number(values.cpus),
     memory: Number(values.memory),
@@ -317,6 +322,29 @@ async function cmdServe(values, positionals) {
 	return 0;
 }
 
+async function cmdBoot(values) {
+	const scripted = values.input !== undefined;
+	if (scripted) {
+		let typed = values.input.replace(/\\n/g, "\n").replace(/\\t/g, "\t");
+		if (!typed.endsWith("\n")) typed += "\n";
+		const result = await boot({
+			distro: values.distro ?? "alpine",
+			memory: Number(values.memory),
+			kernel: values.kernel,
+			input: typed,
+		});
+		process.stdout.write(result.output);
+		return 0;
+	}
+	const result = await boot({
+		distro: values.distro ?? "alpine",
+		memory: Number(values.memory),
+		kernel: values.kernel,
+		timeoutMs: Number(values.timeout) * 1000,
+	});
+	return result ? 0 : 1;
+}
+
 async function cmdRecord(values, positionals) {
 	const [dir, ...rest] = positionals;
 	if (!dir) throw new Error("record needs a directory: armory record DIR -- COMMAND");
@@ -329,7 +357,7 @@ async function cmdRecord(values, positionals) {
 		cpus: Number(values.cpus),
 		setup: values.setup,
 		kernel: values.kernel,
-		distro: values.distro,
+		distro: values.distro ?? "none",
 		store: values.store ? new ChunkStore(values.store) : undefined,
 		timeoutMs: Number(values.timeout),
 		maxCheckpoints: Number(values["max-checkpoints"]),
@@ -539,7 +567,8 @@ async function main() {
     allowPositionals: true,
     options: {
       out: { type: "string", short: "o", default: "base.armory" },
-      distro: { type: "string", default: "none" },
+      distro: { type: "string" },
+      input: { type: "string" },
       setup: { type: "string" },
       cpus: { type: "string", default: "1" },
       note: { type: "string" },
@@ -595,6 +624,8 @@ async function main() {
       return await cmdTrace(values, rest);
     case "serve":
       return await cmdServe(values, rest);
+    case "boot":
+      return await cmdBoot(values);
     case "record":
       return await cmdRecord(values, rest);
     case "rewind":

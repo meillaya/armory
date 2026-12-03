@@ -9,10 +9,20 @@ is Linux 7.x compiled to WebAssembly, and user programs are unmodified aarch64
 binaries running on a real MMU. A snapshot is the guest's memory, so a restore
 continues exactly where the frozen machine stopped.
 
+It also boots a whole machine the way unkernel does: `armory boot` puts a real
+Alpine or Debian on your terminal, with your host's directories mounted and the
+host's network. armory's own thing is what it does with that machine: record
+what it did, replay and rewind it, run one checkpoint as many machines, and
+enforce what it may do.
+
 ## Quick start
 
 ```sh
 npm install
+
+node src/cli.mjs boot                    # Alpine, interactive; Ctrl-] leaves
+node src/cli.mjs boot --distro none      # the base shell (busybox)
+node src/cli.mjs boot --input 'uname -a' # scripted: type it, print the output
 
 node src/cli.mjs snap --out base.armory --setup 'mkdir -p /work && echo ready > /work/marker'
 node src/cli.mjs fire base.armory -n 4 -- 'cat /work/marker; echo machine=$ARMORY_MACHINE; uname -r'
@@ -40,6 +50,7 @@ node src/cli.mjs trace --kernel kernels/kwtrace.wasm -- 'cat /etc/passwd'
 
 | Command | What it does |
 |---|---|
+| `boot` | Boot a full machine on the traced kernel: Alpine by default (`--distro alpine|debian|none`), `--memory MiB`, `--kernel FILE`; the console is your terminal, Ctrl-] leaves. `--input TEXT` scripts it. |
 | `snap` | Boot one machine, run `--setup`, freeze it into an artifact. `--trace` records its syscalls too; `--fail`/`--redirect`/`--policy` bake rules into it; `--inline` keeps one self-contained file; `--base` writes a delta against an earlier artifact; `--memory MiB` sets the guest's memory (the size every restore will use). |
 | `policy DIR` | Derive the syscalls and paths a recorded run used, as allow rules (`--out FILE` writes them). |
 | `fire FILE -n N -- CMD` | Restore N independent machines from `FILE` and run `CMD` in each, spread over `--workers N` worker threads (default: one per machine). Each machine sees its index as `$ARMORY_MACHINE`. `--json` for machine output. |

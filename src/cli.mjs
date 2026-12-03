@@ -332,6 +332,7 @@ async function cmdRecord(values, positionals) {
 		store: values.store ? new ChunkStore(values.store) : undefined,
 		timeoutMs: Number(values.timeout),
 		maxCheckpoints: Number(values["max-checkpoints"]),
+		breaks: values.break ?? [],
 	});
 	const journal = result.journal;
 	if (values.json) {
@@ -509,6 +510,7 @@ async function main() {
       "only-nr": { type: "string" },
       every: { type: "string", default: "1000" },
       "max-checkpoints": { type: "string", default: "64" },
+      break: { type: "string", multiple: true },
       fail: { type: "string", multiple: true },
       redirect: { type: "string", multiple: true },
       "no-compare": { type: "boolean", default: false },

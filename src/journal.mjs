@@ -23,7 +23,7 @@ import { createKernel, decodeSnapshot, encodeSnapshot, fetchDistro } from "unker
 import { readArtifact, writeArtifact } from "./artifact.mjs";
 import { ChunkStore, sha256 } from "./store.mjs";
 import { attachTrace } from "./trace.mjs";
-import { attachTrap } from "./trap.mjs";
+import { attachTrap, parseRule } from "./trap.mjs";
 import { serveClock } from "./clock.mjs";
 
 export const JOURNAL_FORMAT = "armory/journal/1";
@@ -50,7 +50,7 @@ async function distroImage(name) {
  */
 export async function record(
 	dir,
-	{ command, every = 1000, memory = 512, cpus = 1, setup, kernel, distro = "none", store, timeoutMs = 600_000, maxCheckpoints = 64 } = {},
+	{ command, every = 1000, memory = 512, cpus = 1, setup, kernel, distro = "none", store, timeoutMs = 600_000, maxCheckpoints = 64, breaks = [] } = {},
 ) {
 	if (!command) throw new Error("record needs a command");
 	const out = resolve(dir);
@@ -94,6 +94,13 @@ export async function record(
 		throw new Error(`record needs the traced kernel: ${error?.message ?? error}`);
 	}
 
+	// A break takes one checkpoint the moment its syscall shows up in the
+	// trace. The machine parks at the next snapshot point, so the checkpoint is
+	// a few calls after the match, which the trace records.
+	const breakRules = breaks.map((text) => ({ text, ...parseRule(text) }));
+	const breakQueue = [];
+	const fired = new Set();
+
 	const warnings = [];
 	if (every > reader.ringSize) {
 		warnings.push(`--every ${every} is larger than the ${reader.ringSize}-record ring: a busy stretch can drop records`);
@@ -107,6 +114,7 @@ export async function record(
 			events.push(...batch);
 			total += batch.length;
 		}
+		return batch;
 	};
 
 	// A checkpoint is a snapshot (the machine is held for ~10 ms while it is
@@ -122,7 +130,7 @@ export async function record(
 	let writes = Promise.resolve();
 	const failures = [];
 
-	const checkpoint = async () => {
+	const checkpoint = async (breakText = null) => {
 		let encoded;
 		let guestMs = 0;
 		await vm.snapshot({
@@ -136,14 +144,35 @@ export async function record(
 		});
 		const index = nextIndex++;
 		const file = join(snapdir, `${String(index).padStart(3, "0")}.snap`);
-		checkpoints.push({ index, events: total, guestMs, raw: file, bytes: encoded.length });
+		checkpoints.push({ index, events: total, guestMs, raw: file, bytes: encoded.length, ...(breakText ? { break: breakText } : {}) });
 		writes = writes.then(() => writeFile(file, encoded)).catch((error) => failures.push(`writing checkpoint ${index}: ${error?.message ?? error}`));
 	};
 
 	const timer = setInterval(() => {
 		if (stopping) return;
-		drain();
-		if (busy || total - lastEvents < every) return;
+		const batch = drain();
+		for (let i = 0; i < breakRules.length; i++) {
+			if (fired.has(i)) continue;
+			const rule = breakRules[i];
+			const hit = batch.some((event) =>
+				event.kind === "enter" && event.nr === rule.nr && (!rule.path || event.name === rule.path));
+			if (hit) {
+				fired.add(i);
+				breakQueue.push(rule.text);
+			}
+		}
+		if (busy) return;
+		if (breakQueue.length) {
+			const text = breakQueue.shift();
+			busy = true;
+			void checkpoint(text)
+				.catch((error) => failures.push(`break ${text}: ${error?.message ?? error}`))
+				.finally(() => {
+					busy = false;
+				});
+			return;
+		}
+		if (total - lastEvents < every) return;
 		if (nextIndex >= maxCheckpoints - 1) {
 			// One slot is kept for the state after the command.
 			if (!limited) {
@@ -175,8 +204,26 @@ export async function record(
 
 	stopping = true;
 	clearInterval(timer);
-	drain();
+	const rest = drain();
+	for (let i = 0; i < breakRules.length; i++) {
+		if (fired.has(i)) continue;
+		const rule = breakRules[i];
+		const hit = rest.some((event) => event.kind === "enter" && event.nr === rule.nr && (!rule.path || event.name === rule.path));
+		if (hit) {
+			fired.add(i);
+			breakQueue.push(rule.text);
+		}
+	}
 	while (busy) await new Promise((done) => setTimeout(done, 2));
+	// A break the last drain found still gets its checkpoint, at the state the
+	// command left behind if it ended first.
+	for (const text of breakQueue.splice(0)) {
+		try {
+			await checkpoint(text);
+		} catch (failure) {
+			failures.push(`break ${text}: ${failure?.message ?? failure}`);
+		}
+	}
 	try {
 		await checkpoint(); // the state after the command
 	} catch (failure) {
@@ -210,6 +257,7 @@ export async function record(
 			stored.push({
 				index: entry.index,
 				events: entry.events,
+				...(entry.break ? { break: entry.break } : {}),
 				guestMs: entry.guestMs,
 				artifact: relative(out, artifact),
 				bytes: entry.bytes,

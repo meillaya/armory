@@ -47,7 +47,7 @@ node src/cli.mjs trace --kernel kernels/kwtrace.wasm -- 'cat /etc/passwd'
 | `demo` | snap + fire + a summary, with timings. |
 | `trace` | Boot the traced kernel, run `CMD`, and print every syscall it made, with the paths it named. `--fail` / `--redirect` make a matching syscall answer an error or open another path. |
 | `serve [ARTIFACT\|DIR]` | Put the rack in a browser tab: a local page that restores machines in Web Workers and caches snapshot chunks in OPFS. `--port`, `--host`, `--store`, `--kernel`. |
-| `record DIR -- CMD` | Run `CMD` on the traced kernel and write a journal: its syscall trace, plus a checkpoint snapshot every `--every` records, one before the command and one after it. `--max-checkpoints` (default 64) bounds how many are kept. |
+| `record DIR -- CMD` | Run `CMD` on the traced kernel and write a journal: its syscall trace, plus a checkpoint snapshot every `--every` records, one before the command and one after it. `--max-checkpoints` (default 64) bounds how many are kept; `--break SYSCALL[:PATH]` takes one the moment that syscall appears. |
 | `rewind DIR --at N -- CMD` | Restore the last checkpoint at or before record `N` and run `CMD` in that machine. `--list` prints the checkpoints, `--trace` the replay's syscalls, `--fail`/`--redirect` change a syscall. |
 | `replay DIR [--at N]` | Re-run the command the journal recorded from a checkpoint (the start by default) and compare its syscalls with the recorded ones. `--exact-time` serves the wall clock values the recording saw; `--fail`/`--redirect` turn it into a what-if run. |
 
@@ -111,6 +111,19 @@ runs a new command in it; `--at 0` replays from the start. The checkpoints are
 ordinary artifacts in the chunk store, so pages the command did not touch are
 stored once, and the machine has no disks, so each checkpoint restores on its
 own.
+
+A break is the same checkpoint, triggered by what the command does rather than
+by the record count:
+
+```sh
+node src/cli.mjs record run --break openat:/etc/passwd --kernel kernels/kwtrace.wasm -- cat /etc/passwd
+# journal.json: checkpoints[1].break = "openat:/etc/passwd"
+```
+
+The host sees the matching record in the trace ring and asks for a snapshot at
+once; the kernel parks at its next consistent point, so the checkpoint lands a
+few calls after the match (the trace records how many), and its entry carries
+the rule that took it. The page shows the marked checkpoint on the timeline.
 
 Snapshots are taken while the command runs: the kernel yields to the host every
 20 ms, and the host checkpoints when the interval has passed. The trace rings

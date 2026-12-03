@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -88,4 +88,27 @@ test("a replay sees the clock the recording saw", { timeout: 300_000, skip: proc
 	const again = await replay(dir, { at: 0, store, exactTime: true });
 	assert.ok(again.clock?.served > 0, `the replay did not serve a clock (${JSON.stringify(again.clock)})`);
 	assert.equal(again.result.stdout, journal.result.stdout, "the replayed command saw another time");
+});
+
+test("a break takes a checkpoint at the matching syscall", { timeout: 300_000, skip }, async () => {
+	const home = await mkdtemp(join(tmpdir(), "armory-break-"));
+	const store = new ChunkStore(join(home, "store"));
+	const dir = join(home, "run");
+	const { journal } = await record(dir, {
+		command: "cat /etc/passwd",
+		every: 100_000,
+		memory: 256,
+		kernel,
+		store,
+		breaks: ["openat:/etc/passwd"],
+	});
+	const note = journal.checkpoints.find((checkpoint) => checkpoint.break === "openat:/etc/passwd");
+	assert.ok(note, JSON.stringify(journal.checkpoints.map((checkpoint) => checkpoint.break ?? null)));
+	const trace = (await readFile(join(dir, "trace.jsonl"), "utf8"))
+		.split("\n")
+		.filter(Boolean)
+		.map((line) => JSON.parse(line));
+	const at = trace.findIndex((event) => event.kind === "enter" && event.name === "/etc/passwd");
+	assert.ok(at >= 0, "the trace does not contain the openat");
+	assert.ok(note.events > at, `the break checkpoint is at record ${note.events}, before the match at ${at}`);
 });

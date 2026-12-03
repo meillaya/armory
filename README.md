@@ -49,6 +49,7 @@ node src/cli.mjs trace --kernel kernels/kwtrace.wasm -- 'cat /etc/passwd'
 | `serve [ARTIFACT\|DIR]` | Put the rack in a browser tab: a local page that restores machines in Web Workers and caches snapshot chunks in OPFS. `--port`, `--host`, `--store`, `--kernel`. |
 | `record DIR -- CMD` | Run `CMD` on the traced kernel and write a journal: its syscall trace, plus a checkpoint snapshot every `--every` records, one before the command and one after it. `--max-checkpoints` (default 64) bounds how many are kept; `--break SYSCALL[:PATH]` takes one the moment that syscall appears. |
 | `rewind DIR --at N -- CMD` | Restore the last checkpoint at or before record `N` and run `CMD` in that machine. `--list` prints the checkpoints, `--trace` the replay's syscalls, `--fail`/`--redirect` change a syscall. |
+| `cluster DIR [--at N] [--count N]` | Restore one checkpoint into `N` machines at once and replay the recorded command in each, comparing every trace with the recording. |
 | `replay DIR [--at N]` | Re-run the command the journal recorded from a checkpoint (the start by default) and compare its syscalls with the recorded ones. `--exact-time` serves the wall clock values the recording saw; `--fail`/`--redirect` turn it into a what-if run. |
 
 `--store DIR` (or `$ARMORY_STORE`) picks the chunk store; `--kernel FILE` picks
@@ -111,6 +112,18 @@ runs a new command in it; `--at 0` replays from the start. The checkpoints are
 ordinary artifacts in the chunk store, so pages the command did not touch are
 stored once, and the machine has no disks, so each checkpoint restores on its
 own.
+
+`cluster` is the same checkpoint in several machines at once: restore it `N`
+times in parallel, replay the recorded command in each, and compare each trace
+with the recording. Same state, same command, independent runs:
+
+```sh
+node src/cli.mjs cluster run --at 0 --count 4
+# cluster run -> #0 · 4 machines in 1.2 s
+#   #0  exit 0 · 761/761 calls match · 0.4 s
+#   ...
+#   all green
+```
 
 A break is the same checkpoint, triggered by what the command does rather than
 by the record count:

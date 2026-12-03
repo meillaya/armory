@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { checkpointAt, readJournal, record, replay, rewind } from "../src/journal.mjs";
+import { checkpointAt, cluster, readJournal, record, replay, rewind } from "../src/journal.mjs";
 import { ChunkStore } from "../src/store.mjs";
 
 const kernel = process.env.ARMORY_KERNEL;
@@ -116,4 +116,22 @@ test("a break takes a checkpoint at the matching syscall", { timeout: 300_000, s
 	// run before the cycle's consistent point, so the distance grows with the
 	// load (well under the old timer's reach, and the break is still marked).
 	assert.ok(note.events - at <= 128, `the break checkpoint is ${note.events - at} records past the match`);
+});
+
+test("a cluster restores one checkpoint into several machines", { timeout: 300_000, skip }, async () => {
+	const home = await mkdtemp(join(tmpdir(), "armory-cluster-"));
+	const store = new ChunkStore(join(home, "store"));
+	const dir = join(home, "run");
+	await record(dir, { command: "cat /etc/passwd", every: 100_000, memory: 256, kernel, store, timeoutMs: 120_000 });
+	const { runs, wallMs } = await cluster(dir, { at: 0, count: 3, store });
+	assert.equal(runs.length, 3);
+	assert.ok(wallMs > 0);
+	for (const run of runs) {
+		assert.equal(run.error, undefined, `machine ${run.index}: ${run.error}`);
+		assert.equal(run.result.exitCode, 0);
+		assert.ok(
+			run.match.matched / run.match.compared >= 0.9,
+			`machine ${run.index} matched ${run.match.matched}/${run.match.compared}`,
+		);
+	}
 });

@@ -365,6 +365,28 @@ export async function record(
 	return { dir: out, journal, store: { newBytes: chunkStore.newBytes, reused: chunkStore.reused, written: chunkStore.written } };
 }
 
+/**
+ * Restore one checkpoint into `count` machines at once and replay the recorded
+ * command in each, comparing every trace with the recording. Same state, same
+ * command, independent runs: the time-travel cluster.
+ */
+export async function cluster(dir, { at = 0, count = 4, store, timeoutMs = 300_000 } = {}) {
+	if (!Number.isInteger(count) || count < 1 || count > 16) throw new Error("cluster: count must be between 1 and 16");
+	const started = performance.now();
+	const runs = await Promise.all(
+		Array.from({ length: count }, async (_, index) => {
+			const machineStarted = performance.now();
+			try {
+				const result = await replay(dir, { at, store, timeoutMs });
+				return { index, ms: performance.now() - machineStarted, ...result };
+			} catch (error) {
+				return { index, ms: performance.now() - machineStarted, error: error?.message ?? String(error) };
+			}
+		}),
+	);
+	return { runs, wallMs: performance.now() - started };
+}
+
 /** Read and validate a journal's header. */
 export async function readJournal(dir) {
 	const out = resolve(dir);

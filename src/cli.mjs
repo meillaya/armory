@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { artifactSize } from "./artifact.mjs";
-import { readJournal, record, replay, rewind } from "./journal.mjs";
+import { cluster, readJournal, record, replay, rewind } from "./journal.mjs";
 import { derivePolicy, formatRule, parsePolicy, policyRules } from "./policy.mjs";
 import { fire, show, snap } from "./rack.mjs";
 import { ChunkStore } from "./store.mjs";
@@ -35,6 +35,7 @@ Usage:
                     [--json] [--kernel FILE] -- [COMMAND]
   armory replay DIR [--at N] [--trace] [--fail RULE] [--redirect RULE]
                     [--exact-time] [--no-compare] [--json] [--kernel FILE]
+  armory cluster DIR [--at N] [--count N] [--json]
   armory --help | --version
 
 snap freezes one real Linux kernel into a single .armory file. fire restores
@@ -387,6 +388,48 @@ async function cmdPolicy(values, positionals) {
 	return 0;
 }
 
+async function cmdCluster(values, positionals) {
+	const [dir] = positionals;
+	if (!dir) throw new Error("cluster needs a journal: armory cluster DIR [--at N] [--count N]");
+	const count = values.count === undefined ? 4 : Number(values.count);
+	const { runs, wallMs } = await cluster(dir, {
+		at: values.at === undefined ? 0 : Number(values.at),
+		count,
+		store: values.store ? new ChunkStore(values.store) : undefined,
+		timeoutMs: Number(values.timeout),
+	});
+	const failed = runs.filter((run) => run.error || (run.result?.exitCode ?? 1) !== 0);
+	if (values.json) {
+		console.log(JSON.stringify({
+			count,
+			wallMs,
+			runs: runs.map((run) => ({
+				index: run.index,
+				ms: run.ms,
+				error: run.error ?? null,
+				checkpoint: run.checkpoint?.index ?? null,
+				exitCode: run.result?.exitCode ?? null,
+				match: run.match ?? null,
+			})),
+		}, null, 2));
+		return failed.length ? 1 : 0;
+	}
+	const checkpoint = runs[0]?.checkpoint;
+	console.log(`cluster ${dir} -> #${checkpoint?.index ?? "?"} · ${count} machines in ${(wallMs / 1000).toFixed(1)} s`);
+	for (const run of runs) {
+		const label = `  #${run.index}`;
+		if (run.error) {
+			console.log(`${label}  error: ${run.error}`);
+			continue;
+		}
+		const exit = run.result?.exitCode ?? run.result?.signal ?? "?";
+		const match = run.match ? `${run.match.matched}/${run.match.compared}` : "not compared";
+		console.log(`${label}  exit ${exit} · ${match} calls match · ${(run.ms / 1000).toFixed(1)} s`);
+	}
+	console.log(failed.length ? `  ${failed.length} failed` : "  all green");
+	return failed.length ? 1 : 0;
+}
+
 async function cmdReplay(values, positionals) {
 	const [dir] = positionals;
 	if (!dir) throw new Error("replay needs a journal: armory replay DIR [--at N]");
@@ -516,6 +559,7 @@ async function main() {
       "no-compare": { type: "boolean", default: false },
       "exact-time": { type: "boolean", default: false },
       policy: { type: "string" },
+      count: { type: "string" },
       at: { type: "string" },
       list: { type: "boolean", default: false },
       timeout: { type: "string", default: "600000" },
@@ -557,6 +601,8 @@ async function main() {
       return await cmdRewind(values, rest);
     case "replay":
       return await cmdReplay(values, rest);
+    case "cluster":
+      return await cmdCluster(values, rest);
     case "policy":
       return await cmdPolicy(values, rest);
     case "demo":

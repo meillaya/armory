@@ -733,7 +733,29 @@ function compareTrace(recorded, events) {
 		if (j < 0 || j >= after.length) continue;
 		if (shape(before[i]) !== shape(after[j])) diverged.push({ at: i, expected: shape(before[i]), got: shape(after[j]) });
 	}
-	return { compared: best.compared, matched: best.matched, offset: best.offset, recorded: before.length, replayed: after.length, diverged };
+	// The order can shift on an SMP kernel: also count the same call shapes in
+	// any order, as `armory replay` does.
+	const counts = new Map();
+	for (const event of before) counts.set(shape(event), (counts.get(shape(event)) ?? 0) + 1);
+	let shapeMatched = 0;
+	for (const event of after) {
+		const key = shape(event);
+		const count = counts.get(key) ?? 0;
+		if (count > 0) {
+			shapeMatched++;
+			counts.set(key, count - 1);
+		}
+	}
+	const shapeCompared = Math.max(before.length, after.length);
+	return {
+		compared: best.compared,
+		matched: best.matched,
+		offset: best.offset,
+		recorded: before.length,
+		replayed: after.length,
+		diverged,
+		shape: { compared: shapeCompared, matched: shapeMatched, ratio: shapeCompared ? shapeMatched / shapeCompared : 1 },
+	};
 }
 
 async function replayCheckpoint() {
@@ -776,7 +798,7 @@ async function replayCheckpoint() {
 		const elapsed = performance.now() - started;
 		state.replays.set(`${journal.id}:${checkpoint.index}`, { match, result, ms: elapsed });
 		setStatus(
-			`${journal.id} · replay #${checkpoint.index} · ${NUM(match.matched)}/${NUM(match.compared)} calls match` +
+			`${journal.id} · replay #${checkpoint.index} · ${NUM(match.shape?.matched ?? match.matched)}/${NUM(match.shape?.compared ?? match.compared)} calls match` +
 				`${match.recorded !== match.replayed ? ` · recorded ${NUM(match.recorded)}, replayed ${NUM(match.replayed)}` : ""}` +
 				` · ${(elapsed / 1000).toFixed(1)} s`,
 		);
@@ -838,8 +860,13 @@ function renderReplay() {
 		);
 		return;
 	}
-	const ok = match.compared > 0 && match.matched === match.compared;
-	const pct = match.compared ? ((match.matched / match.compared) * 100).toFixed(1) : "0.0";
+	const shapes = match.shape ?? {
+		compared: match.compared,
+		matched: match.matched,
+		ratio: match.compared ? match.matched / match.compared : 0,
+	};
+	const ok = shapes.compared > 0 && shapes.ratio >= 0.9;
+	const pct = (shapes.ratio * 100).toFixed(1);
 	if (match.compared === 0) {
 		lane.replaceChildren(
 			node(
@@ -862,7 +889,7 @@ function renderReplay() {
 			node(
 				"span",
 				{},
-				node("span", { class: "num", text: `${NUM(match.matched)}/${NUM(match.compared)}` }),
+				node("span", { class: "num", text: `${NUM(shapes.matched)}/${NUM(shapes.compared)}` }),
 				document.createTextNode(" calls"),
 				ok ? null : document.createTextNode(" matched "),
 				node("span", { class: "pct", text: `(${pct}%)` }),

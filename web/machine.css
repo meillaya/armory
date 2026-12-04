@@ -1,0 +1,224 @@
+/* armory — the live machine: boot bar, console, live trace.
+   The console is a real ANSI terminal in the tracks language; the trace panel
+   below is the page's own. */
+
+body.machine {
+	grid-template-columns: minmax(0, 1fr);
+	grid-template-rows: auto auto minmax(0, 1fr) auto 24px;
+}
+
+body.machine .topwrap,
+body.machine .head,
+body.machine .machine-canvas,
+body.machine .trace-pane,
+body.machine .status {
+	grid-column: 1;
+}
+
+body.machine .topwrap {
+	grid-row: 1;
+}
+
+body.machine .head {
+	grid-row: 2;
+}
+
+body.machine .machine-canvas {
+	grid-row: 3;
+}
+
+body.machine .trace-pane {
+	grid-row: 4;
+}
+
+body.machine .status {
+	grid-row: 5;
+}
+
+/* the artifact canvas is hidden in this view; keep the trace at its own height
+   even when that canvas is empty */
+body.machine:has(#machines:empty):has(#trace[open]:not([hidden])) {
+	grid-template-rows: auto auto minmax(0, 1fr) auto 24px;
+}
+
+body.machine:has(#machines:empty):has(#trace[open]:not([hidden])) .trace-pane {
+	display: block;
+}
+
+body.machine:has(#machines:empty):has(#trace[open]:not([hidden])) .trace {
+	display: block;
+}
+
+body.machine:has(#machines:empty):has(#trace[open]:not([hidden])) .trace-body {
+	height: 248px;
+}
+
+/* ── boot bar ────────────────────────────────────────────────────────────── */
+
+.machine-bar .opt {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+
+.machine-bar select {
+	height: 32px;
+	padding: 0 8px;
+	border: 1px solid var(--line2);
+	background: var(--ground);
+	color: var(--ink);
+	font: 11px/1 var(--mono);
+	color-scheme: dark;
+}
+
+.machine-bar select:disabled {
+	color: var(--dimmer);
+	border-color: var(--line);
+}
+
+.machine-bar select:hover:not(:disabled) {
+	border-color: var(--line2);
+	color: var(--ink);
+}
+
+.machine-bar .spacer {
+	flex: 1;
+}
+
+/* a live dot on the boot tab */
+#machine-card.live::after {
+	content: "";
+	display: inline-block;
+	width: 4px;
+	height: 4px;
+	margin-left: 6px;
+	border-radius: 50%;
+	background: var(--good);
+	vertical-align: 1px;
+}
+
+/* ── console ─────────────────────────────────────────────────────────────── */
+
+.machine-canvas {
+	display: flex;
+	flex-direction: column;
+	min-height: 0;
+}
+
+.console-row {
+	display: grid;
+	grid-template-columns: 192px minmax(0, 1fr);
+	flex: 1;
+	min-height: 0;
+}
+
+.console-gutter {
+	display: flex;
+	flex-direction: column;
+	justify-content: flex-start;
+	gap: 4px;
+	padding: 10px 12px;
+	border-right: 1px solid var(--line);
+}
+
+.console-gutter b {
+	font: 600 12px/1 var(--mono);
+	color: var(--ink);
+}
+
+.console-gutter span {
+	font: 9px/1.2 var(--mono);
+	letter-spacing: 0.12em;
+	text-transform: uppercase;
+	color: var(--dimmer);
+}
+
+.console-lane {
+	position: relative;
+	min-width: 0;
+	min-height: 0;
+}
+
+.console {
+	height: 100%;
+	overflow-y: auto;
+	overflow-x: hidden;
+	padding: 12px 14px;
+	background: #08090b;
+	color: var(--ink);
+	font: 12px/16px var(--mono);
+	cursor: text;
+	outline: none;
+	scrollbar-width: thin;
+	scrollbar-color: var(--line2) transparent;
+	-webkit-font-smoothing: antialiased;
+}
+
+.console:focus-visible {
+	outline: 1px solid var(--accent);
+	outline-offset: -1px;
+}
+
+.term-history,
+.term-screen {
+	min-width: 0;
+}
+
+.term-screen {
+	min-height: 100%;
+}
+
+.console .line {
+	height: 16px;
+	white-space: pre;
+	overflow: hidden;
+}
+
+.console .cur {
+	background: var(--accent);
+	color: var(--accent-ink);
+}
+
+.console:not(:focus) .cur {
+	background: transparent;
+	outline: 1px solid var(--accent);
+	outline-offset: -1px;
+	color: var(--ink);
+}
+
+.console-empty {
+	position: absolute;
+	inset: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	pointer-events: none;
+	background: #08090b;
+	color: var(--dimmer);
+	font: 10px/1.5 var(--mono);
+	letter-spacing: 0.02em;
+}
+
+/* ── narrow ──────────────────────────────────────────────────────────────── */
+
+@media (max-width: 900px) {
+	.console-row {
+		grid-template-columns: 124px minmax(0, 1fr);
+	}
+
+	.console {
+		padding: 10px;
+		font-size: 11px;
+	}
+
+	.machine-canvas .console-gutter {
+		padding: 10px 10px;
+	}
+}
+
+@media (max-width: 900px) {
+	/* the base narrow trace layout is 340px tall; keep it in the machine view */
+	body.machine:has(#machines:empty):has(#trace[open]:not([hidden])) .trace-body {
+		height: 340px;
+	}
+}

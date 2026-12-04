@@ -5,9 +5,10 @@
 // the same bytes the Node store keeps), and fires machines with unkernel's
 // wasm build — one Web Worker per machine, so the restores and the guest CPU
 // time overlap instead of sharing this thread.
-import { checkSupport, createKernel, decodeSnapshot } from "/sdk/web.mjs";
+import { bundledKernelUrl, checkSupport, createKernel, decodeSnapshot } from "/sdk/web.mjs";
 import { SYSCALLS } from "/lib/syscalls.mjs";
 import { attachTrace } from "/lib/trace.mjs";
+import { Terminal } from "./terminal.mjs";
 
 const $ = (id) => document.getElementById(id);
 const syscallName = (nr) => SYSCALLS[nr] ?? `syscall${nr}`;
@@ -32,9 +33,31 @@ const state = {
 	replay: null, // { running, token, vm }
 	run: false, // the journal's run view (machine tracks) is showing
 	gated: false,
+	// the live machine
+	machineView: false,
+	machine: {
+		phase: "off", // off | booting | live | stopped | failed
+		vm: null,
+		term: null,
+		reader: null,
+		events: [],
+		total: 0,
+		bootMs: 0,
+		bootedAt: 0,
+		cols: 0,
+		rows: 0,
+		options: { distro: "alpine", memory: 1024 },
+		hasTrace: false,
+		error: null,
+		traceTimer: 0,
+		renderTimer: 0,
+		upTimer: 0,
+	},
 };
 
 const NUM = (n) => Number(n ?? 0).toLocaleString("en-US");
+const traceTime = (ms) =>
+	ms < 1000 ? `${ms.toFixed(2)}ms` : ms < 10_000 ? `${(ms / 1000).toFixed(2)}s` : `${(ms / 1000).toFixed(1)}s`;
 const guestLabel = (ms) => `${(ms / 1000).toFixed(2)} s`;
 
 // The errno names the kernel policy rules carry (mirrors src/trap.mjs).
@@ -187,7 +210,10 @@ async function refresh() {
 		renderJournals();
 		const keepJournal = state.journal && state.journals.find((journal) => journal.id === state.journal.id);
 		const keep = state.info && data.artifacts.find((artifact) => artifact.id === state.info.id);
-		if (keepJournal) await selectJournal(keepJournal.id, { silent: true });
+		if (state.machineView) {
+			renderMachineHead();
+			updateMachineStatus();
+		} else if (keepJournal) await selectJournal(keepJournal.id, { silent: true });
 		else if (keep) await select(keep.id, { silent: true });
 		else if (data.artifacts.length) await select(data.artifacts[0].id, { silent: true });
 		else clearSelection();
@@ -259,11 +285,13 @@ function markSelected() {
 	for (const card of $("artifacts").children) card.classList.toggle("selected", card.dataset.id === state.info?.id);
 	for (const card of $("journals").children)
 		card.classList.toggle("selected", card.dataset.id === state.journal?.id);
+	updateMachineCard();
 }
 
 function clearSelection() {
 	state.info = null;
 	exitJournalMode();
+	hideMachineView();
 	$("empty").hidden = false;
 	$("detail").hidden = true;
 	$("controls").hidden = true;
@@ -278,6 +306,7 @@ async function select(id, { silent = false } = {}) {
 	const info = state.artifacts.find((artifact) => artifact.id === id);
 	if (!info) return;
 	exitJournalMode();
+	hideMachineView();
 	state.info = info;
 	markSelected();
 	$("empty").hidden = true;
@@ -508,6 +537,7 @@ function selectCheckpoint(index) {
 async function selectJournal(id, { silent = false } = {}) {
 	const journal = state.journals.find((entry) => entry.id === id);
 	if (!journal) return;
+	hideMachineView();
 	if (!state.journal && artifactCommand === null) artifactCommand = $("command").value;
 	const keepCheckpoint = state.journal?.id === journal.id ? state.checkpoint?.index : null;
 	state.journal = journal;
@@ -1263,7 +1293,7 @@ function pairCalls(records) {
 	return rows;
 }
 
-function renderTrace(records, { total = records.length, procs = false } = {}) {
+function renderTrace(records, { total = records.length, procs = false, live = false, tail = false } = {}) {
 	const rows = pairCalls(records);
 	const t0 = rows[0]?.ts ?? records[0]?.ts ?? 0;
 
@@ -1292,12 +1322,15 @@ function renderTrace(records, { total = records.length, procs = false } = {}) {
 				)
 			: rows;
 		const list = document.createDocumentFragment();
-		for (const row of shown.slice(0, 400)) {
+		const window = tail ? shown.slice(-400) : shown.slice(0, 400);
+		const omitted = shown.length - window.length;
+		if (omitted > 0 && tail) list.append(node("li", { class: "more", text: `… ${omitted} earlier` }));
+		for (const row of window) {
 			list.append(
 				node(
 					"li",
 					{},
-					node("span", { class: "t", text: `${((row.ts - t0) / 1e6).toFixed(2)}ms` }),
+					node("span", { class: "t", text: traceTime((row.ts - t0) / 1e6) }),
 					node("span", { class: "cpu", text: `[${row.cpu}]` }),
 					node("span", { class: "proc", text: `${row.comm}:${row.pid}`, title: `${row.comm}:${row.pid}` }),
 					node("span", { class: "call", text: syscallName(row.nr) }),
@@ -1309,12 +1342,10 @@ function renderTrace(records, { total = records.length, procs = false } = {}) {
 		$("trace-count").textContent = needle
 			? `${shown.length} of ${rows.length} calls · filter “${needle}”`
 			: procs
-				? `${NUM(total)} records · ${NUM(rows.length)} calls`
+				? `${live ? "live · " : ""}${NUM(total)} records · ${NUM(rows.length)} calls`
 				: `${rows.length} syscalls · ${records.filter((event) => event.kind === "exit").length} returns`;
 		$("events").replaceChildren(list);
-		if (shown.length > 400) {
-			$("events").append(node("li", { class: "more", text: `… ${shown.length - 400} more` }));
-		}
+		if (omitted > 0 && !tail) $("events").append(node("li", { class: "more", text: `… ${omitted} more` }));
 	};
 	const procsNode = $("procs");
 	if (procs) {
@@ -1351,6 +1382,319 @@ function chips() {
 	};
 }
 
+
+/* ── the live machine ────────────────────────────────────────────────────── */
+
+const MACHINE_LINE = 16;
+
+/** The kernel this page can boot: the traced one the journals recorded on,
+    else a traced artifact's, else whatever the server serves. */
+function machineKernel() {
+	const journal = state.journals.find((entry) => entry.kernelUrl);
+	if (journal) return { url: journal.kernelUrl, release: journal.kernel?.release ?? "?", traced: true, from: journal.id };
+	const traced = state.artifacts.find((artifact) => artifact.kernelUrl && artifact.header?.trace);
+	if (traced) return { url: traced.kernelUrl, release: traced.header?.kernel?.release ?? "?", traced: true, from: traced.id };
+	const any = state.artifacts.find((artifact) => artifact.kernelUrl);
+	if (any) return { url: any.kernelUrl, release: any.header?.kernel?.release ?? "?", traced: false, from: any.id };
+	// nothing served: the SDK's own kernel boots, untraced
+	return { url: bundledKernelUrl, release: "bundled", traced: false, from: "the sdk" };
+}
+
+function clockText(seconds) {
+	const h = Math.floor(seconds / 3600);
+	const m = Math.floor((seconds % 3600) / 60);
+	const s = seconds % 60;
+	return `${h > 0 ? `${h}:` : ""}${String(m).padStart(h > 0 ? 2 : 1, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function fitConsole() {
+	const el = $("console");
+	const rect = el.getBoundingClientRect();
+	const style = getComputedStyle(el);
+	const padX = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+	const padY = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
+	const probe = document.createElement("span");
+	probe.style.cssText = "position:absolute;visibility:hidden;white-space:pre;font:inherit";
+	probe.textContent = "0".repeat(100);
+	el.append(probe);
+	const charW = probe.getBoundingClientRect().width / 100 || 7.2;
+	probe.remove();
+	return {
+		cols: Math.max(20, Math.floor((rect.width - padX) / charW)),
+		rows: Math.max(6, Math.floor((rect.height - padY) / MACHINE_LINE)),
+	};
+}
+
+function updateMachineCard() {
+	const card = $("machine-card");
+	card.classList.toggle("selected", state.machineView);
+	card.classList.toggle("live", state.machine.phase === "live");
+}
+
+function renderMachineHead() {
+	const m = state.machine;
+	const kernel = machineKernel();
+	const distro = m.options.distro;
+	$("detail-name").textContent = "machine";
+	const phase =
+		m.phase === "live"
+			? node("span", { class: "chip good", text: "live" })
+			: m.phase === "booting"
+				? node("span", { class: "chip accent", text: "booting" })
+				: m.phase === "stopped"
+					? node("span", { class: "chip", text: "stopped" })
+					: m.phase === "failed"
+						? node("span", { class: "chip bad", text: "failed" })
+						: node("span", { class: "chip", text: "not booted" });
+	const chips = [phase, node("span", { class: "chip", text: distro === "none" ? "base shell" : distro })];
+	if (kernel) chips.push(node("span", { class: "chip", text: kernel.release }));
+	$("detail-chips").replaceChildren(...chips);
+	const facts = [
+		["distro", distro === "none" ? "none · base shell" : distro],
+		["memory", `${m.options.memory} MiB`],
+		["kernel", kernel ? `${kernel.release} (${kernel.traced ? "traced" : "bundled"})` : "no served kernel"],
+	];
+	if (m.cols) facts.push(["console", `${m.cols}×${m.rows}`]);
+	if (m.bootMs) facts.push(["boot", fmt.ms(m.bootMs)]);
+	if (m.hasTrace) facts.push(["trace", m.total ? `${NUM(m.total)} records` : "waiting"]);
+	$("detail-facts").replaceChildren(
+		...facts.flatMap(([key, value]) => [node("dt", { text: key }), node("dd", { text: value })]),
+	);
+	const busy = m.phase === "booting";
+	const live = m.phase === "live";
+	$("boot-distro").disabled = busy || live;
+	$("boot-memory").disabled = busy || live;
+	$("boot").hidden = live;
+	$("boot").disabled = busy || !kernel;
+	$("boot").textContent = busy ? "booting…" : "boot";
+	$("reboot").hidden = !live;
+	$("shutdown").hidden = !(live || busy);
+	$("shutdown").disabled = busy;
+	$("console-state").textContent = m.phase;
+	$("console-empty").hidden = Boolean(m.term);
+	updateMachineCard();
+}
+
+function updateMachineStatus() {
+	if (!state.machineView) return;
+	const m = state.machine;
+	const kernel = machineKernel();
+	if (m.phase === "live") {
+		const seconds = Math.max(0, Math.floor((performance.now() - m.bootedAt) / 1000));
+		setStatus(
+			`machine · ${m.options.distro === "none" ? "base shell" : m.options.distro} · ${m.options.memory} MiB` +
+				` · up ${clockText(seconds)} · ${NUM(m.total)} trace records · click the console to type`,
+		);
+		return;
+	}
+	if (m.phase === "booting") return setStatus(`machine · booting ${m.options.distro} · ${m.options.memory} MiB`);
+	if (m.phase === "stopped") return setStatus(`machine · stopped · ${m.options.distro} · ${m.options.memory} MiB`);
+	if (m.phase === "failed") return setStatus(`machine · boot failed · ${m.error ?? ""}`, "bad");
+	setStatus(
+		kernel ? `machine · not booted · ${kernel.release} served by ${kernel.from}` : "machine · no served kernel",
+	);
+}
+
+function selectMachine() {
+	exitJournalMode();
+	state.machineView = true;
+	state.info = null;
+	state.journal = null;
+	document.body.classList.add("machine");
+	$("tracks").hidden = true;
+	$("machine-canvas").hidden = false;
+	$("detail").hidden = false;
+	$("controls").hidden = true;
+	$("machine-bar").hidden = false;
+	$("budget").hidden = true;
+	$("replay-pane").hidden = true;
+	$("back").hidden = true;
+	$("checkpoint").hidden = true;
+	$("policy").hidden = true;
+	$("empty").hidden = true;
+	markSelected();
+	const m = state.machine;
+	$("trace").hidden = !(m.hasTrace && m.events.length);
+	if (m.hasTrace && m.events.length && state.machineView) renderMachineTrace();
+	if (m.phase === "live") {
+		const fit = fitConsole();
+		if (fit.cols !== m.cols || fit.rows !== m.rows) resizeMachine(fit);
+		$("console").focus();
+	}
+	renderMachineHead();
+	updateMachineStatus();
+}
+
+function hideMachineView() {
+	if (!state.machineView) return;
+	state.machineView = false;
+	document.body.classList.remove("machine");
+	$("machine-canvas").hidden = true;
+	$("machine-bar").hidden = true;
+	$("tracks").hidden = false;
+	$("console").blur();
+	updateMachineCard();
+}
+
+function resizeMachine(fit) {
+	const m = state.machine;
+	if (!m.term) return;
+	m.term.resize(fit.cols, fit.rows);
+	m.cols = fit.cols;
+	m.rows = fit.rows;
+	try {
+		m.vm?.resize?.(fit.cols, fit.rows);
+	} catch {}
+	$("console").scrollTop = $("console").scrollHeight;
+	renderMachineHead();
+	updateMachineStatus();
+}
+
+async function bootMachine() {
+	const m = state.machine;
+	if (m.phase === "booting" || m.phase === "live" || !state.machineView) return;
+	const kernel = machineKernel();
+	if (!kernel) {
+		showBanner("no served kernel: keep an artifact or journal in the served directory, then refresh");
+		return;
+	}
+	const distro = $("boot-distro").value;
+	const memory = Number($("boot-memory").value);
+	m.options = { distro, memory };
+	m.phase = "booting";
+	m.error = null;
+	m.events = [];
+	m.total = 0;
+	m.hasTrace = false;
+	m.bootMs = 0;
+	showBanner("");
+	const fit = fitConsole();
+	if (!m.term) {
+		m.term = new Terminal($("console"), {
+			cols: fit.cols,
+			rows: fit.rows,
+			onData: (data) => state.machine.vm?.write(data),
+			onLeave: () => $("console").blur(),
+		});
+	} else {
+		m.term.reset(fit.cols, fit.rows);
+	}
+	m.term.live = false;
+	m.cols = fit.cols;
+	m.rows = fit.rows;
+	$("console-empty").hidden = true;
+	$("trace").hidden = true;
+	renderMachineHead();
+	updateMachineStatus();
+	const started = performance.now();
+	try {
+		const vm = await createKernel({
+			kernel: kernel.url,
+			...(distro !== "none" ? { distro: `/distro/${distro}` } : {}),
+			memoryMiB: memory,
+			consoleSize: { cols: m.cols, rows: m.rows },
+			onOutput: (bytes) => m.term?.write(bytes),
+		});
+		m.vm = vm;
+		m.bootMs = performance.now() - started;
+		m.bootedAt = performance.now();
+		m.phase = "live";
+		m.term.live = true;
+		vm.exited.then(() => {
+			if (state.machine.vm === vm) onMachineExit();
+		}, () => {});
+		try {
+			m.reader = attachTrace(vm);
+			m.hasTrace = true;
+			$("trace").hidden = false;
+			requestAnimationFrame(() => {
+				if (!state.machineView) return;
+				const fit = fitConsole();
+				if (fit.cols !== m.cols || fit.rows !== m.rows) resizeMachine(fit);
+				$("console").scrollTop = $("console").scrollHeight;
+			});
+			m.traceTimer = setInterval(() => {
+				if (!m.reader) return;
+				const batch = m.reader.drain();
+				if (!batch.length) return;
+				m.events.push(...batch);
+				m.total += batch.length;
+				if (m.events.length > 20000) m.events.splice(0, m.events.length - 20000);
+			}, 120);
+			m.renderTimer = setInterval(() => {
+				if (state.machineView) renderMachineTrace();
+			}, 400);
+		} catch {
+			m.hasTrace = false;
+			$("trace").hidden = true;
+		}
+		m.upTimer = setInterval(() => {
+			if (state.machineView) {
+				renderMachineHead();
+				updateMachineStatus();
+			}
+		}, 1000);
+		renderMachineHead();
+		updateMachineStatus();
+		if (state.machineView) $("console").focus();
+	} catch (error) {
+		m.phase = "failed";
+		m.error = error?.message ?? String(error);
+		m.vm = null;
+		m.term.live = false;
+		m.term.write(`\r\n[armory] boot failed: ${m.error}\r\n`);
+		showBanner(`boot: ${m.error}`);
+		renderMachineHead();
+		updateMachineStatus();
+	}
+}
+
+function onMachineExit() {
+	const m = state.machine;
+	if (m.phase !== "live") return;
+	m.phase = "stopped";
+	m.term.live = false;
+	clearInterval(m.traceTimer);
+	clearInterval(m.renderTimer);
+	clearInterval(m.upTimer);
+	m.traceTimer = 0;
+	m.renderTimer = 0;
+	m.upTimer = 0;
+	try {
+		m.reader?.close();
+	} catch {}
+	m.reader = null;
+	m.vm = null;
+	renderMachineHead();
+	updateMachineStatus();
+	updateMachineCard();
+}
+
+async function stopMachine() {
+	const m = state.machine;
+	if (m.phase === "booting") return;
+	if (m.vm) await m.vm.stop().catch(() => {});
+	if (m.phase === "live") onMachineExit();
+}
+
+async function rebootMachine() {
+	const m = state.machine;
+	if (m.phase !== "live") return;
+	await stopMachine();
+	await bootMachine();
+}
+
+function renderMachineTrace() {
+	const m = state.machine;
+	if (!m.hasTrace || !m.events.length) return;
+	const list = $("events");
+	const top = list.scrollTop;
+	const atBottom = top + list.clientHeight >= list.scrollHeight - 24;
+	const window = m.events.length > 4000 ? m.events.slice(-4000) : m.events;
+	renderTrace(window, { total: m.total, procs: true, live: true, tail: true });
+	list.scrollTop = atBottom ? list.scrollHeight : top;
+}
+
 async function boot() {
 	state.cache = new ChunkCache();
 	await state.cache.open();
@@ -1377,6 +1721,36 @@ async function boot() {
 			else fire();
 		}
 	};
+	$("machine-card").onclick = () => selectMachine();
+	$("trace").addEventListener("toggle", () => {
+		if (!state.machineView || !state.machine.term) return;
+		requestAnimationFrame(() => {
+			if (!state.machineView) return;
+			resizeMachine(fitConsole());
+		});
+	});
+	$("boot").onclick = () => bootMachine();
+	$("reboot").onclick = () => rebootMachine();
+	$("shutdown").onclick = () => stopMachine();
+	$("boot-distro").onchange = () => {
+		state.machine.options.distro = $("boot-distro").value;
+		renderMachineHead();
+		updateMachineStatus();
+	};
+	$("boot-memory").onchange = () => {
+		state.machine.options.memory = Number($("boot-memory").value);
+		renderMachineHead();
+		updateMachineStatus();
+	};
+	let resizeTimer = 0;
+	window.addEventListener("resize", () => {
+		clearTimeout(resizeTimer);
+		resizeTimer = setTimeout(() => {
+			if (!state.machineView || !state.machine.term) return;
+			const fit = fitConsole();
+			if (fit.cols !== state.machine.cols || fit.rows !== state.machine.rows) resizeMachine(fit);
+		}, 200);
+	});
 
 	updateControls();
 	await refresh();

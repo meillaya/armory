@@ -7,6 +7,7 @@
 		<title>armory — tracks</title>
 		<link rel="stylesheet" href="/assets/style.css" />
 		<link rel="stylesheet" href="/assets/journal.css" />
+		<link rel="stylesheet" href="/assets/machine.css" />
 	</head>
 	<body>
 		<div class="topwrap">
@@ -23,6 +24,13 @@
 					<div id="journals" class="artifacts"></div>
 					<span class="group-empty" id="journals-empty" hidden>none</span>
 					<span class="group-hint" id="journals-hint" hidden>armory record DIR -- command</span>
+				</div>
+				<span class="sep" aria-hidden="true"></span>
+				<div class="nav-group">
+					<span class="group">machine</span>
+					<div id="machine-nav" class="artifacts">
+						<button id="machine-card" class="card" type="button">boot</button>
+					</div>
 				</div>
 				<div class="top-right">
 					<div class="chips" id="chips"></div>
@@ -68,10 +76,35 @@
 					<button id="stop" class="ghost" disabled>stop</button>
 				</div>
 			</div>
+			<div class="controls machine-bar" id="machine-bar" hidden>
+				<label class="opt">
+					<span class="lbl">distro</span>
+					<select id="boot-distro">
+						<option value="alpine">alpine</option>
+						<option value="debian">debian</option>
+						<option value="none">none · base shell</option>
+					</select>
+				</label>
+				<label class="opt">
+					<span class="lbl">memory</span>
+					<select id="boot-memory">
+						<option value="256">256 MiB</option>
+						<option value="512">512 MiB</option>
+						<option value="1024" selected>1024 MiB</option>
+						<option value="2048">2048 MiB</option>
+					</select>
+				</label>
+				<span class="spacer"></span>
+				<div class="actions">
+					<button id="boot" class="primary">boot</button>
+					<button id="reboot" class="ghost" hidden>reboot</button>
+					<button id="shutdown" class="ghost" hidden>stop</button>
+				</div>
+			</div>
 			<p class="budget" id="budget" hidden></p>
 		</section>
 
-		<main class="timeline">
+		<main class="timeline" id="tracks">
 			<div class="ruler-row">
 				<span class="gutter">tracks</span>
 				<div class="ruler" id="ruler" aria-hidden="true">
@@ -91,6 +124,21 @@
 					workers.
 				</p>
 				<code>armory snap --distro none</code>
+			</div>
+		</main>
+
+		<main class="timeline machine-canvas" id="machine-canvas" hidden>
+			<div class="console-row">
+				<div class="console-gutter">
+					<b id="console-state">off</b>
+					<span>console</span>
+				</div>
+				<div class="console-lane">
+					<div class="console" id="console" tabindex="0" role="application" aria-label="machine console"></div>
+					<div class="console-empty" id="console-empty">
+						<span>no machine · choose a distro and boot</span>
+					</div>
+				</div>
 			</div>
 		</main>
 

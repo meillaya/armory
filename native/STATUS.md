@@ -86,6 +86,44 @@ The ABI spec is in `native/docs/abi.md` (84 imports, WASI layouts, Asyncify
 contract, snapshot/park/restore, vsock/kwtty/pty, GPL boundary, verification
 ledger). It confirms the empty-table rule and the `start_unwind` stop snapshot.
 
+## Native chaos: the 200-branch replay run
+
+`armory chaos <journal> --native --run --check CMD` plans and executes the
+whole matrix in-process and writes `chaos/report.json`/`.md` plus one finding
+artifact per crash or corrupt branch. Measured on a fresh 50-record journal
+(1229 trace records, 210 eligible calls, 2 checkpoints and 6 points):
+
+- **200 branches** (errno, short, crash, eintr, post-error; 40 each) in
+  **51.5 s** of branch wall time, 200/200 completed, **120 findings**: 40
+  crash, 80 corrupt (errno + post-error), 80 survived (short + eintr), 0
+  error, 0 hang, 0 missed. The baseline checker exits 0 with `ok`, and every
+  branch applied exactly one rule (`matched=1`).
+- On the **149 branches** the two runners share, the native replay outcomes,
+  check exit codes and checker stdout match the Node point-resume run exactly.
+- The run command:
+  `./native/target/release/armory chaos /tmp/chaos-loop --native --run --check '/work/bin/chaosdb checkloop /work 50' --timeout-ms 30000 --force`
+
+The missing piece was the console protocol. The base shell's line editor asks
+the terminal for its cursor position before it runs a typed line; the Session
+baseline did not send the reply, so the shell echoed the command and then sat
+in the line editor (`armory fire` always prepends `\x1b[1;1R`). The checker's
+exit is now framed on the console between `__ARMORY_COUT_BEGIN` and
+`__ARMORY_COUT_END=`, echoed as split strings so the host's typed echo cannot
+match them: the marker stops the branch and the parser keeps the checker's
+output instead of the prompt and echo. The baseline and every branch now use
+the same protocol, and classification compares checker output, not terminal
+noise.
+
+The runner also plans in **replay mode** (`PlanOptions::replay_only`): every
+branch starts at the chosen checkpoint and its `skip` is counted from that
+same start. Before this, the planner paired branches with mid-run park points
+while the runner restarted from the command checkpoint, so a skip could land
+on the wrong call; the 149-branch comparison is what exposed it. Mid-run
+resume and `powerloss` branches are skipped with a warning in replay mode
+because they need the detachable pty. Without `--native`, `--run` delegates to
+the Node host, which still covers all six fault kinds through points and
+powerloss (~8 s with 8 workers).
+
 ## The browser and the pty protocol are in
 
 - **Browser Asyncify host**: `web/asyncify/` (delegated) loads the 33 MB
@@ -124,19 +162,17 @@ ledger). It confirms the empty-table rule and the `start_unwind` stop snapshot.
   path), not restore-specific. The Node fire/exec handshakes on the same
   checkpoint. After the IRQ fix: the detachable pty (`ttys`) and
   `record --points`.
-- **Native `armory chaos`**: the branch Session is ready (`Session::branch`:
-  CoW image, fault patch, console command/checker, stop marker, finding
-  snapshot); the CLI, the report, and the 200-branch fan-out are not wired.
-  The console command-boundary path avoids vsock; the point/power-loss
-  branches need the pty glue.
-- **Native CLI**: `armory fire` (restore + console command), `serve`, then
-  `record`/`chaos`. The current spike binary is the host prototype.
+- **Native point resume and powerloss**: the in-process runner replays from
+  the command-boundary checkpoint. A branch that starts from a
+  `record --points` park (`mode: resume`) or models powerloss needs the
+  detachable pty / kwtty handshake, which still stalls on the native IRQ-6
+  delivery (above). The native plan skips powerloss with a warning; the Node
+  host covers both.
+- **Native CLI**: `fire`/`exec`/`chaos` work; `record` and `serve` are still
+  the Node CLI. The current spike binary is the host prototype.
 - **Browser Asyncify host**: the user chose "Asyncify everywhere"; native
   findings need a browser host for the Asyncify module. The current page's
   JSPI host remains for the existing Node/JSPI artifacts.
-- **200-branch native chaos**: depends on vsock/pty (or a console-only
-  workload) and the native CLI.
-
 ## Commands
 
 ```
@@ -164,6 +200,10 @@ cargo build --release -p armory-wasm      # armory binary
   --kernel artifacts/kwtrace-asyncify.wasm \
   --restore-artifact /tmp/chaos-loop/snapshots/000.armory --wall-ms 3000 \
   --input 'echo node-artifact-restored; uname -r'
+
+# native chaos: 200 replay branches from a recorded journal
+./native/target/release/armory chaos /tmp/chaos-loop --native --run \
+  --check '/work/bin/chaosdb checkloop /work 50' --timeout-ms 30000 --force
 ```
 
 Logs: `/tmp/host-boot3.log` (shell + command), `/tmp/host-restore.log` and
@@ -171,7 +211,7 @@ Logs: `/tmp/host-boot3.log` (shell + command), `/tmp/host-restore.log` and
 
 ## Not done yet
 
-- Native restore, detachable pty, vsock/tty exec, 9p, distro/block.
-- Native `fire`/`chaos`/`record`/`serve` CLI.
+- Native detachable pty (point resume and powerloss), vsock/tty exec, 9p,
+  distro/block.
+- Native `record`/`serve` CLI.
 - The browser Asyncify host (if option 1).
-- The 200-branch native benchmark (depends on restore).

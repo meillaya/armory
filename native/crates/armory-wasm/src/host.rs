@@ -1414,11 +1414,13 @@ fn wasi_fd_write(
 		} else {
 			std::io::stdout().write_all(&bytes)?;
 		}
-		eprintln!(
-			"trace: fd_write fd={fd} len={} {:?}",
-			len,
-			String::from_utf8_lossy(&bytes[..bytes.len().min(80)])
-		);
+		if std::env::var_os("ARMORY_TRACE_FD").is_some() {
+			eprintln!(
+				"trace: fd_write fd={fd} len={} {:?}",
+				len,
+				String::from_utf8_lossy(&bytes[..bytes.len().min(80)])
+			);
+		}
 		{
 			let state = caller.data_mut();
 			state.console.extend_from_slice(&bytes);
@@ -1465,7 +1467,9 @@ fn wasi_fd_read(
 	let nread = param_i32(params, 3)? as usize;
 	let memory = caller.data().memory.unwrap();
 	let iov = read_iovs(&memory, &*caller, iovs, n)?;
-	eprintln!("trace: fd_read fd={fd} want={n} stdin={}", caller.data().wasi.stdin.len());
+	if std::env::var_os("ARMORY_TRACE_FD").is_some() {
+		eprintln!("trace: fd_read fd={fd} want={n} stdin={}", caller.data().wasi.stdin.len());
+	}
 	if fd == 0 {
 		if caller.data().wasi.stdin.is_empty() {
 			set_result(results, 0, Val::I32(EAGAIN))?;

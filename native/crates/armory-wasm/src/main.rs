@@ -31,10 +31,15 @@ usage:
   armory exec <artifact.armory> [--kernel PATH] [--store DIR] -- <command>
   armory chaos <journal-dir> [--list|--json] [--max N] [--at N] [--faults k,k]
                [--paths P]... [--comm NAME] [--all-io] [--strategy S]
+               [--run --check CMD [--native] [--parallel N] [--timeout-ms N]]
   armory [host flags]
 
 exec runs the command through the guest's kwtty service (the native vm.exec:
 pipes, stdout/stderr, exit status); fire uses the console.
+
+chaos --run executes the planned branches. By default it delegates to the
+Node pty host, which resumes recorded points and covers powerloss. --native
+runs them in-process in replay mode (five fault kinds; no point resume).
 
 host flags:
   --kernel PATH          Asyncify kernel bundle (default native/artifacts/kwtrace-asyncify.wasm)
@@ -349,13 +354,16 @@ fn chaos(args: &[String]) -> Result<()> {
 	let dir = dir.context("chaos needs a journal directory")?;
 	let journal = Journal::read(&dir).with_context(|| format!("reading the journal at {dir}"))?;
 	let events = journal.read_trace(&dir)?.unwrap_or_default();
+	// The in-process runner replays from the checkpoint through the console;
+	// it cannot resume a mid-run park, so the plan must not ask it to.
+	plan_options.replay_only = native_runner;
 	let plan = plan_chaos(&journal, &events, &plan_options)?;
 	if run {
-		// Option 2: the branch runner uses the Node host's pty/kwtty path,
-		// which completes the restored guest's console/checker work on the
-		// same checkpoints (the native Session branch still has a console
-		// discrepancy on checkpoint 001; see STATUS.md). --native keeps the
-		// in-process runner for that work.
+		// Without --native the branch runner uses the Node host's pty/kwtty
+		// path: it resumes recorded points and models powerloss, which the
+		// in-process console replay cannot. --native plans in replay mode
+		// (five fault kinds, every branch from the command checkpoint) and
+		// runs the whole matrix in-process.
 		if !native_runner {
 			let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
 			let cli = repo.join("src/cli.mjs");
@@ -437,18 +445,56 @@ fn marker_with_number(text: &str, marker: &str) -> Option<(usize, i64)> {
 	None
 }
 
-fn parse_console(console: &[u8]) -> ParsedConsole {
+/// Take the console text after the last typed echo of `line`, so a parsed
+/// stream holds the program's output and not the terminal's echo of the
+/// command. A restored console echoes every typed line.
+fn after_echo(text: &str, line: &str) -> String {
+	let Some(pos) = text.rfind(line) else {
+		return text.trim_end().to_string();
+	};
+	let start = text[pos..]
+		.find('\n')
+		.map(|n| pos + n + 1)
+		.unwrap_or(pos + line.len());
+	text[start..].trim_end().to_string()
+}
+
+/// Cut a stream at the typed echo of the next command, dropping the prompt
+/// that precedes it.
+fn before_echo(mut text: String, line: &str) -> String {
+	if let Some(pos) = text.find(line) {
+		text.truncate(pos);
+	}
+	match text.rfind('\n') {
+		Some(n) => text[..n].trim_end().to_string(),
+		None => text.trim_end().to_string(),
+	}
+}
+
+fn parse_console(console: &[u8], command: &str, check_cmd: &str) -> ParsedConsole {
 	let text = String::from_utf8_lossy(console);
 	let status = marker_with_number(&text, "__ARMORY_STATUS=");
-	let check = marker_with_number(&text, "__ARMORY_CHECK=");
-	let command_stdout = status
-		.as_ref()
-		.map(|(pos, _)| text[..*pos].trim_end().to_string())
-		.unwrap_or_default();
-	let check_stdout = match (&status, &check) {
-		(Some((status_pos, _)), Some((check_pos, _))) if status_pos < check_pos => {
-			let start = text[*status_pos..].find('\n').map(|n| status_pos + n + 1).unwrap_or(*check_pos);
-			text[start..*check_pos].trim_end().to_string()
+	let check = marker_with_number(&text, "__ARMORY_COUT_END=");
+	// The checker's own output lives between the BEGIN line and the END
+	// marker; strip the typed echo of the checker command from it.
+	let begin = text.find("__ARMORY_COUT_BEGIN").and_then(|pos| {
+		text[pos..]
+			.find('\n')
+			.map(|n| pos + n + 1)
+			.or(Some(pos + "__ARMORY_COUT_BEGIN".len()))
+	});
+	const STATUS_ECHO: &str = "echo \"__ARMORY_STAT\"\"US=$?\"";
+	let command_stdout = match (&status, command.is_empty()) {
+		(Some((pos, _)), false) => before_echo(after_echo(&text[..*pos], command), STATUS_ECHO),
+		(Some((pos, _)), true) => text[..*pos].trim_end().to_string(),
+		_ => String::new(),
+	};
+	let check_stdout = match (begin, &check) {
+		(Some(start), Some((end, _))) if start <= *end => {
+			// The END echo's own typed line follows the checker's output and
+			// precedes the marker; drop it and the prompt in front of it.
+			const END_ECHO: &str = "echo \"__ARMORY_COU\"\"T_END=$?\"";
+			before_echo(after_echo(&text[start..*end], check_cmd), END_ECHO)
 		}
 		_ => String::new(),
 	};
@@ -557,7 +603,7 @@ fn run_chaos(
 	let image = SnapshotImage::new(&base.memory)?;
 	let session = Session::new(host)?;
 	let restore_input = base.input.clone();
-	let stop_marker = b"__ARMORY_CHECK=".to_vec();
+	let stop_marker = b"__ARMORY_COUT_END=".to_vec();
 	// The baseline checker runs on the checkpoint *after* the command (the
 	// durable state the recording produced), as the Node host does.
 	let baseline_checkpoint = journal
@@ -572,27 +618,30 @@ fn run_chaos(
 	let baseline_out = session.branch(BranchSpec {
 		image: Some(baseline_image),
 		restoring: true,
-		input: format!("{check_cmd}\n"),
+		input: format!(
+			"echo \"__ARMORY_COU\"\"T_BEGIN\"\n{check_cmd}\necho \"__ARMORY_COU\"\"T_END=$?\""
+		),
 		restore_input: baseline_snapshot.input.clone(),
 		memory_mib: 256,
-		// Match the fire path's HostOptions defaults: no wall, 1200 switches.
-		wall_ms: 0,
+		// The END marker ends the run as soon as the checker's exit is on
+		// the console; the wall is a backstop if the checker never returns.
+		wall_ms: 8000,
 		max_switches: 1200,
-		stop_marker: Vec::new(),
+		stop_marker: stop_marker.clone(),
 		snapshot: false,
 		fault: None,
 		exec: None,
 		vsock: None,
-		cursor: false,
+		cursor: true,
 	})?;
-	let base_parsed = parse_console(&baseline_out.console);
+	let base_parsed = parse_console(&baseline_out.console, "", check_cmd);
 	let baseline_check = CheckResult::normalize(base_parsed.check_exit, None, &base_parsed.check_stdout, "");
 	if baseline_check.exit_code != Some(0) {
 		bail!("the baseline check failed (exit {:?})", baseline_check.exit_code);
 	}
 	let baseline = BaselineCheck::new(check_cmd, baseline_check.clone());
 	let branch_input = format!(
-		"{}\necho \"__ARMORY_STAT\"\"US=$?\"\n{check_cmd}\necho \"__ARMORY_CHEC\"\"K=$?\"\n",
+		"{}\necho \"__ARMORY_STAT\"\"US=$?\"\necho \"__ARMORY_COU\"\"T_BEGIN\"\n{check_cmd}\necho \"__ARMORY_COU\"\"T_END=$?\"",
 		journal.command
 	);
 	let total = limit.unwrap_or(plan.branches.len()).min(plan.branches.len());
@@ -608,7 +657,7 @@ fn run_chaos(
 			image: Some(image.clone()),
 			restoring: true,
 			input: branch_input.clone(),
-			restore_input: baseline_snapshot.input.clone(),
+			restore_input: restore_input.clone(),
 			memory_mib: 256,
 			wall_ms: timeout_ms,
 			max_switches: 1200,
@@ -617,9 +666,9 @@ fn run_chaos(
 			fault: Some(fault),
 			exec: None,
 			vsock: None,
-			cursor: false,
+			cursor: true,
 		})?;
-		let parsed = parse_console(&outcome.console);
+		let parsed = parse_console(&outcome.console, &journal.command, check_cmd);
 		let check_result = CheckResult::normalize(parsed.check_exit, None, &parsed.check_stdout, "");
 		let matched = outcome.fault.as_ref().map(|state| state.matched > 0).unwrap_or(false);
 		let signal = parsed.status.filter(|status| *status >= 128).map(|status| status - 128);
@@ -749,4 +798,51 @@ fn run_chaos(
 		report.summary.wall_ms
 	);
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn parses_the_checker_between_the_cout_markers() {
+		let console = b"\x1b[33mbase\x1b[0m ~ # echo \"__ARMORY_COU\"\"T_BEGIN\"\r\n\
+__ARMORY_COUT_BEGIN\r\n\
+\x1b[33mbase\x1b[0m ~ # /work/bin/chaosdb checkloop /work 50\r\n\
+ok\r\n\
+\x1b[33mbase\x1b[0m ~ # echo \"__ARMORY_COU\"\"T_END=$?\"\r\n\
+__ARMORY_COUT_END=0\r\n";
+		let parsed = parse_console(console, "", "/work/bin/chaosdb checkloop /work 50");
+		assert_eq!(parsed.check_exit, Some(0));
+		assert_eq!(parsed.check_stdout, "ok");
+	}
+
+	#[test]
+	fn parses_the_command_and_checker_of_a_branch() {
+		let console = b"/work/bin/chaosdb loop /work 50\r\nwrote 50 records\r\n\
+\x1b[33mbase\x1b[0m ~ # echo \"__ARMORY_STAT\"\"US=$?\"\r\n\
+__ARMORY_STATUS=0\r\n\
+\x1b[33mbase\x1b[0m ~ # echo \"__ARMORY_COU\"\"T_BEGIN\"\r\n\
+__ARMORY_COUT_BEGIN\r\n\
+\x1b[33mbase\x1b[0m ~ # /work/bin/chaosdb checkloop /work 50\r\n\
+CORRUPT f3.db (missing)\r\n\
+\x1b[33mbase\x1b[0m ~ # echo \"__ARMORY_COU\"\"T_END=$?\"\r\n\
+__ARMORY_COUT_END=1\r\n";
+		let parsed = parse_console(
+			console,
+			"/work/bin/chaosdb loop /work 50",
+			"/work/bin/chaosdb checkloop /work 50",
+		);
+		assert_eq!(parsed.status, Some(0));
+		assert_eq!(parsed.check_exit, Some(1));
+		assert_eq!(parsed.command_stdout, "wrote 50 records");
+		assert_eq!(parsed.check_stdout, "CORRUPT f3.db (missing)");
+	}
+
+	#[test]
+	fn a_missing_marker_is_no_result() {
+		let parsed = parse_console(b"base ~ # ", "", "/work/bin/chaosdb checkloop /work 50");
+		assert_eq!(parsed.check_exit, None);
+		assert_eq!(parsed.check_stdout, "");
+	}
 }

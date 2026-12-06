@@ -460,6 +460,9 @@ pub struct PlanOptions {
     pub strategy: String,
     /// Replay distance above which a branch is skipped.
     pub max_replay: i64,
+    /// Plan only branches that replay from the chosen checkpoint: no
+    /// mid-run point resume, and no `powerloss` (it needs a durable point).
+    pub replay_only: bool,
 }
 
 impl Default for PlanOptions {
@@ -473,6 +476,7 @@ impl Default for PlanOptions {
             all_io: false,
             strategy: "coverage".to_string(),
             max_replay: DEFAULT_MAX_REPLAY,
+            replay_only: false,
         }
     }
 }
@@ -887,6 +891,18 @@ pub fn plan_chaos(journal: &Journal, events: &[TraceEvent], options: &PlanOption
         )));
     }
 
+    // A replay-only plan starts every branch at the chosen checkpoint. The
+    // point-resume and power-loss modes need the detachable pty (the original
+    // process continues from a mid-run park), which a console replay runner
+    // does not have.
+    let powerloss_skipped = options.replay_only && allowed.remove(&FaultKind::Powerloss);
+    if allowed.is_empty() {
+        return Err(Error::Chaos(
+            "powerloss needs a durable-point resume; the replay runner supports the other five fault kinds"
+                .to_string(),
+        ));
+    }
+
     let mut calls = pair_calls(events);
     let mut eligible = Vec::new();
     for call in &mut calls {
@@ -951,6 +967,11 @@ pub fn plan_chaos(journal: &Journal, events: &[TraceEvent], options: &PlanOption
         }
     };
     let mut warnings = Vec::new();
+    if powerloss_skipped {
+        warnings.push(
+            "powerloss branches are skipped: they need a durable-point resume, and the replay runner has no detachable pty".to_string(),
+        );
+    }
     if let Some(comm) = &target_comm {
         if matches!(comm.as_str(), "sh" | "ash" | "busybox" | "dash") {
             warnings.push(format!(
@@ -1041,10 +1062,14 @@ pub fn plan_chaos(journal: &Journal, events: &[TraceEvent], options: &PlanOption
         } else {
             point_before(&points, call.trace_index, false)
         };
-        let start = point
-            .as_ref()
-            .filter(|point| point.events >= checkpoint.events)
-            .cloned();
+        let start = if options.replay_only {
+            None
+        } else {
+            point
+                .as_ref()
+                .filter(|point| point.events >= checkpoint.events)
+                .cloned()
+        };
         let start_events = start
             .as_ref()
             .map(|point| point.events)
@@ -1365,6 +1390,56 @@ mod tests {
             .branches
             .iter()
             .any(|branch| branch.target.name == "renameat"));
+    }
+
+    #[test]
+    fn replay_only_starts_every_branch_at_the_checkpoint() {
+        let (events, mut journal) = world();
+        journal.points = vec![Point {
+            index: 0,
+            events: 4,
+            sync: true,
+            artifact: "points/000.armory".to_string(),
+            ..Point::default()
+        }];
+        let mut options = PlanOptions::new().with_faults(&["errno", "crash", "powerloss"]);
+        options.replay_only = true;
+        let plan = plan_chaos(&journal, &events, &options).unwrap();
+        assert!(
+            !plan
+                .branches
+                .iter()
+                .any(|branch| branch.kind == "powerloss"),
+            "the replay plan kept a powerloss branch"
+        );
+        assert!(plan.branches.iter().all(|branch| {
+            branch.mode == "replay"
+                && !branch.checkpoint.point
+                && branch.checkpoint.events == 0
+                && branch.artifact == "snapshots/000.armory"
+        }));
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|warning| warning.contains("powerloss")),
+            "no warning about the skipped powerloss matrix: {:?}",
+            plan.warnings
+        );
+        // The same branches a journal with no points at all would plan.
+        journal.points.clear();
+        let without = plan_chaos(
+            &journal,
+            &events,
+            &PlanOptions::new().with_faults(&["errno", "crash"]),
+        )
+        .unwrap();
+        assert_eq!(plan.branches.len(), without.branches.len());
+        for (a, b) in plan.branches.iter().zip(without.branches.iter()) {
+            assert_eq!(a.target.trace_index, b.target.trace_index);
+            assert_eq!(a.skip, b.skip);
+            assert_eq!(a.artifact, b.artifact);
+            assert_eq!(a.checkpoint, b.checkpoint);
+        }
     }
 
     #[test]

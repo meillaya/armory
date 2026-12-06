@@ -57,6 +57,7 @@ const MATRIX = [
 		{ kind: "eintr" },
 		{ kind: "short" },
 		{ kind: "crash" },
+		{ kind: "powerloss" },
 	] },
 	{ names: ["fsync", "fdatasync"], faults: [
 		{ kind: "errno", errno: ERRNO.EIO },
@@ -81,7 +82,7 @@ const MATRIX = [
 	{ names: ["fallocate"], faults: [{ kind: "errno", errno: ERRNO.ENOSPC }, { kind: "errno", errno: ERRNO.EIO }] },
 ];
 
-const FAULT_NAMES = ["errno", "short", "crash", "eintr", "post-error"];
+const FAULT_NAMES = ["errno", "short", "crash", "eintr", "post-error", "powerloss"];
 const SNAPSHOT_OUTCOMES = new Set(["crash", "corrupt"]);
 const now = () => performance.now();
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -308,6 +309,15 @@ export function planChaos({ journal, events, at = 0, max = 200, faults = null, p
 	if (journal.dropped) throw new Error(`the journal dropped ${journal.dropped} trace records; re-record with a smaller --every or a larger ring`);
 	const checkpoint = checkpointAt(journal, at);
 	if (!checkpoint) throw new Error("the journal has no checkpoint to restore");
+	const journalPoints = (journal.points ?? []).slice().sort((a, b) => a.events - b.events);
+	const pointBefore = (index, sync = false) => {
+		let found = null;
+		for (const point of journalPoints) {
+			if (point.events > index) break;
+			if (!sync || point.sync) found = point;
+		}
+		return found;
+	};
 	const wanted = typeof faults === "string" ? faults.split(",").map((value) => value.trim()).filter(Boolean) : faults;
 	const allowed = wanted === null || wanted?.includes("all") ? new Set(FAULT_NAMES) : new Set(wanted);
 	const unknown = [...allowed].filter((name) => !FAULT_NAMES.includes(name));
@@ -351,7 +361,36 @@ export function planChaos({ journal, events, at = 0, max = 200, faults = null, p
 		if (targetComm && call.comm !== targetComm) continue;
 		for (const spec of call.matrix.faults) {
 			if (!allowed.has(spec.kind)) continue;
-			const rule = faultRule(call, spec);
+			let rule;
+			if (spec.kind === "powerloss") {
+				// Power loss: roll back to the last fsync before this write and
+				// kill the process before it can redo the lost writes.
+				const point = pointBefore(call.traceIndex, true);
+				if (!point) {
+					skipped.push({ traceIndex: call.traceIndex, reason: "no fsync point before this write" });
+					continue;
+				}
+				rule = {
+					nr: -1,
+					comm: call.comm,
+					path: "",
+					match: MATCH.exact,
+					skip: 0,
+					count: 1,
+					when: WHEN.enter,
+					action: ACTION.err,
+					value: ERRNO.EINTR,
+					argIndex: -1,
+					argValue: 0,
+					shrink: 0,
+					flags: FLAGS.kill,
+					class: 0,
+					status: "powerloss",
+					point,
+				};
+			} else {
+				rule = faultRule(call, spec);
+			}
 			if (!rule) continue;
 			const key = `${call.traceIndex}:${spec.kind}:${spec.errno ?? rule.argValue}`;
 			if (candidates.some((candidate) => candidate.key === key)) continue;
@@ -363,21 +402,27 @@ export function planChaos({ journal, events, at = 0, max = 200, faults = null, p
 	let id = 0;
 	for (const candidate of selected) {
 		const { call, spec, rule } = candidate;
-		const replayEvents = call.traceIndex - checkpoint.events;
+		const point = spec.kind === "powerloss" ? rule.point : pointBefore(call.traceIndex);
+		const start = point && point.events >= checkpoint.events ? point : null;
+		const startEvents = start ? start.events : checkpoint.events;
+		const replayEvents = call.traceIndex - startEvents;
 		if (replayEvents > maxReplay) {
 			skipped.push({ traceIndex: call.traceIndex, reason: `replay distance ${replayEvents} > ${maxReplay}` });
 			continue;
 		}
 		if (replayEvents < 0) {
-			skipped.push({ traceIndex: call.traceIndex, reason: `the checkpoint starts after the call (${checkpoint.events})` });
+			skipped.push({ traceIndex: call.traceIndex, reason: `the checkpoint starts after the call (${startEvents})` });
 			continue;
 		}
-		rule.skip = countMatches(events, checkpoint.events, call.traceIndex, rule);
+		rule.skip = spec.kind === "powerloss" ? 0 : countMatches(events, startEvents, call.traceIndex, rule);
 		id++;
 		branches.push({
 			id: String(id).padStart(3, "0"),
 			kind: spec.kind,
 			status: rule.status,
+			mode: start ? "resume" : "replay",
+			artifact: start ? start.artifact : checkpoint.artifact,
+			point: start ? { index: start.index, events: start.events, sync: !!start.sync } : null,
 			target: {
 				traceIndex: call.traceIndex,
 				nr: call.nr,
@@ -389,18 +434,18 @@ export function planChaos({ journal, events, at = 0, max = 200, faults = null, p
 			},
 			fault: {
 				kind: spec.kind,
-				text: formatFault(rule),
+				text: spec.kind === "powerloss" ? `powerloss:${call.name}${call.path ? ":" + call.path : ""}` : formatFault(rule),
 				when: rule.when === WHEN.exit ? "exit" : "enter",
 				action: rule.action,
 				errno: spec.errno ? errnoName(spec.errno) : null,
 				shrink: spec.kind === "short" || spec.kind === "crash" ? Number(rule.argValue) : 0,
-				flags: rule.flags & FLAGS.park ? ["park", "kill"] : [],
+				flags: [...(rule.flags & FLAGS.park ? ["park"] : []), ...(rule.flags & FLAGS.kill ? ["kill"] : [])],
 			},
 			rule,
-			checkpoint: { index: checkpoint.index, events: checkpoint.events },
+			checkpoint: { index: start ? start.index : checkpoint.index, events: startEvents, point: !!start },
 			skip: rule.skip,
 			replayEvents,
-			expectedRet: spec.kind === "errno" ? -spec.errno : spec.kind === "eintr" ? -ERRNO.EINTR : spec.kind === "post-error" ? -spec.errno : Number(rule.argValue),
+			expectedRet: spec.kind === "powerloss" ? -ERRNO.EINTR : spec.kind === "errno" ? -spec.errno : spec.kind === "eintr" ? -ERRNO.EINTR : spec.kind === "post-error" ? -spec.errno : Number(rule.argValue),
 		});
 	}
 	return {
@@ -455,7 +500,7 @@ function reportMarkdown(report) {
 	return lines.join("\n") + "\n";
 }
 
-function workerData(snapshot, kernelModule, kernelPath, distroPath, cpus, memoryMiB, command, check, baseline, timeoutMs) {
+function workerData(snapshot, kernelModule, kernelPath, distroPath, cpus, memoryMiB, command, check, baseline, timeoutMs, extra = {}) {
 	return {
 		snapshot,
 		kernelModule,
@@ -467,6 +512,7 @@ function workerData(snapshot, kernelModule, kernelPath, distroPath, cpus, memory
 		check,
 		baselineCheck: baseline,
 		timeoutMs,
+		...extra,
 	};
 }
 
@@ -579,7 +625,24 @@ export async function runChaos(dir, options = {}) {
 
 	const started = now();
 	const count = Math.max(1, Math.min(plan.branches.length, Number(parallel) || Math.min(8, availableParallelism())));
-	const staticData = workerData(shared, kernelModule, kernelPath, distroPath, journal.cpus ?? 1, journal.memory ?? 512, journal.command, check, baseline, timeoutMs);
+	const staticData = workerData(
+		shared,
+		kernelModule,
+		kernelPath,
+		distroPath,
+		journal.cpus ?? 1,
+		journal.memory ?? 512,
+		journal.command,
+		check,
+		baseline,
+		timeoutMs,
+		{
+			journalDir: out,
+			storePath: chunkStore.dir,
+			faultAddr: journal.faultAddr ?? 0,
+			wrap: journal.wrap ?? null,
+		},
+	);
 	const results = new Map();
 	let next = 0;
 	const take = () => (next < plan.branches.length ? plan.branches[next++] : null);
@@ -592,7 +655,13 @@ export async function runChaos(dir, options = {}) {
 				if (!branch) break;
 				const job = {
 					id: branch.id,
+					mode: branch.mode ?? "replay",
+					artifact: branch.artifact,
+					point: branch.point ?? null,
+					kind: branch.kind,
 					rule: branch.rule,
+					command: journal.wrap?.wrapped ?? journal.command,
+					wrap: journal.wrap ?? null,
 					expectedRet: branch.expectedRet,
 					check: !!check,
 					baselineCheck: baseline,
@@ -645,6 +714,7 @@ export async function runChaos(dir, options = {}) {
 			...branch,
 			outcome,
 			crashed: outcome === "crash",
+			powered: !!message.powered,
 			crashParked: !!message.crashParked,
 			result: message.result ? {
 				exitCode: message.result.exitCode ?? null,

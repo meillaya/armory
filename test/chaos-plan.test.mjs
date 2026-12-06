@@ -81,3 +81,24 @@ test("a branch that is too far from its checkpoint is skipped with a warning", (
 	assert.ok(plan.branches.length > 0 || plan.skipped.length > 0);
 	for (const branch of plan.branches) assert.ok(branch.replayEvents <= 2);
 });
+
+test("a journal point is used as the start, and a power-loss branch targets the last fsync", () => {
+	const { events, journal } = world();
+	journal.points = [
+		{ index: 0, events: 0, sync: false, artifact: "points/000.armory" },
+		{ index: 1, events: 2, sync: true, artifact: "points/001.armory" },
+	];
+	const plan = planChaos({ journal, events, paths: ["/work/**"], max: 100, faults: ["powerloss", "crash"] });
+	const loss = plan.branches.find((branch) => branch.kind === "powerloss");
+	assert.ok(loss, JSON.stringify(plan.branches.map((branch) => branch.kind)));
+	assert.equal(loss.mode, "resume");
+	assert.equal(loss.point.sync, true);
+	assert.equal(loss.artifact, "points/001.armory");
+	assert.equal(loss.rule.nr, -1);
+	assert.equal(loss.rule.flags, 2);
+	assert.equal(loss.expectedRet, -4);
+	const crash = plan.branches.find((branch) => branch.kind === "crash");
+	assert.ok(crash);
+	assert.equal(crash.mode, "resume");
+	assert.equal(crash.artifact, "points/001.armory");
+});

@@ -117,6 +117,10 @@ the fault run, `count` bounds how many it catches.
 `KW_FAULT_SET_ARG` is the short-I/O primitive: reducing `write()`'s length
 argument makes the kernel copy fewer bytes, so a torn write is real. Changing
 the return value after the call would only misreport work that was done.
+A rule can also filter by `class`: a watch rule with `KW_FAULT_IO_MASK` parks
+after every I/O call, and `KW_FAULT_CLASS_SYNC` parks after every
+`fsync`/`fdatasync`, which is how `record --points` harvests mid-run checkpoints
+without 16 separate per-syscall rules.
 `KW_FAULT_F_PARK` asks for a park cycle after the call, and `KW_FAULT_F_KILL`
 sends the caller `SIGKILL`; together they stop a process at the fault before
 it can repair the damage.
@@ -181,10 +185,13 @@ Each ring starts with `head`, `dropped` and (at +32) the host-owned `tail`;
 records start at +64. A record is 232 bytes: `ts`, `nr`, `ret`, `args[6]`,
 `pid`, `tgid`, `cpu`, `kind`, `flags`, `comm[16]`, `name[128]`.
 
-`struct kw_fault` starts with version 1, `on`, `nr_rules`, `flags`,
+`struct kw_fault` starts with version 2, `on`, `nr_rules`, `flags`,
 `rule_size` (208), `rules_off`, `pending_off`, `pending_count` (8) and the
 dropped count; the host reads the sizes/offsets and checks the version, so a
-layout change fails loudly instead of writing into the wrong field.
+layout change fails loudly instead of writing into the wrong field. Version 2
+adds the rule's `class` mask; the host patches a decoded snapshot through the
+same offsets, which is what lets a restored mid-run process start with its
+fault already armed.
 
 The version is checked on attach (`src/trace.mjs`), so a kernel built with a
 different ABI fails loudly instead of printing garbage.

@@ -84,7 +84,7 @@ node src/cli.mjs trace --kernel kernels/kwtrace.wasm -- 'cat /etc/passwd'
 | `demo` | snap + fire + a summary, with timings. |
 | `trace` | Boot the traced kernel, run `CMD`, and print every syscall it made, with the paths it named. `--fail` / `--redirect` make a matching syscall answer an error or open another path. |
 | `serve [ARTIFACT\|DIR]` | Put the rack in a browser tab: a local page that restores machines in Web Workers and caches snapshot chunks in OPFS. `--port`, `--host`, `--store`, `--kernel`. |
-| `record DIR -- CMD` | Run `CMD` on the traced kernel and write a journal: its syscall trace, plus a checkpoint snapshot every `--every` records, one before the command and one after it. `--max-checkpoints` (default 64) bounds how many are kept; `--break SYSCALL[:PATH]` takes one the moment that syscall appears. `--put HOSTFILE:GUESTPATH[:MODE]` copies a host binary into the machine first (the setup and the command can then use it). |
+| `record DIR -- CMD` | Run `CMD` on the traced kernel and write a journal: its syscall trace, plus a checkpoint snapshot every `--every` records, one before the command and one after it. `--max-checkpoints` (default 64) bounds how many are kept; `--break SYSCALL[:PATH]` takes one the moment that syscall appears. `--put HOSTFILE:GUESTPATH[:MODE]` copies a host binary into the machine first (the setup and the command can then use it). `--points [--point-every N]` harvests mid-run `KW_TRAP_PARK` snapshots for `chaos`; the command runs on a detachable pty and writes `/run/armory/{out,err,status,done}`. |
 | `rewind DIR --at N -- CMD` | Restore the last checkpoint at or before record `N` and run `CMD` in that machine. `--list` prints the checkpoints, `--trace` the replay's syscalls, `--fail`/`--redirect` change a syscall. |
 | `cluster DIR [--at N] [--count N]` | Restore one checkpoint into `N` machines at once and replay the recorded command in each, comparing every trace with the recording. |
 | `replay DIR [--at N]` | Re-run the command the journal recorded from a checkpoint (the start by default) and compare its syscalls with the recorded ones. `--exact-time` serves the wall clock values the recording saw; `--fail`/`--redirect` turn it into a what-if run. |
@@ -278,21 +278,31 @@ states that crash or fail a checker:
 ```sh
 # put a real binary into the guest (or use one from the distro)
 node src/cli.mjs record run --kernel kernels/kwtrace.wasm --memory 256 \
+  --points --point-every 8 \
   --put ./mydb:/work/bin/mydb --setup 'mkdir -p /work' -- \
   '/work/bin/mydb write /work'
 
 node src/cli.mjs chaos run --check '/work/bin/mydb check /work' \
-  --path '/work/**' --fault errno,short,crash --max 64 --parallel 8
+  --path '/work/**' --fault errno,short,crash,powerloss --max 200 --parallel 8
 
 node src/cli.mjs serve .
 ```
 
-`chaos` restores the command-boundary checkpoint, installs one rule in the
-kernel's fault gate, and runs the command. The rule names the syscall, the
-task's `comm`, the path (for the calls that name one), and a `skip` count: the
-planner counted the matching calls the recording made before the target, so
-the fault lands on the same call instance. A branch whose replay does not
-reach the target is reported as `missed`, never counted as a finding.
+`record --points` runs the command on a detachable pty and harvests snapshots
+at `KW_TRAP_PARK`: one after every `fsync`/`fdatasync` (the durable barrier)
+and one every `--point-every` other I/O calls. The command writes its output
+and a done/status marker to `/run/armory`, so its own process can be resumed
+after a restore.
+
+`chaos` then chooses, for every target, the latest harvested point before it,
+patches the fault rule into the snapshot's guest memory **before restoring**,
+reattaches the command's detachable session, and lets the original process run
+on to the fault. The rule names the syscall, the task's `comm`, the path (for
+the calls that name one), and a `skip` count: the planner counted the matching
+calls from the point to the target. A branch that does not reach the target is
+reported as `missed`, never counted as a finding. Journals recorded without
+`--points` still work: they fall back to the command-boundary checkpoint and
+replay the command.
 
 The fault kinds are:
 
@@ -305,6 +315,12 @@ The fault kinds are:
 - `eintr` — an interrupted call.
 - `post-error` — the call runs, then reports an error (`fsync` returns `EIO`
   after the data was written).
+- `powerloss` — for a write after a durable point, restore the point after
+  the last `fsync`, kill the process before its first syscall, and run the
+  checker against the durable state. This is the "we lost every write since
+  the last fsync" branch: it catches a missing `fsync` after a rename, a WAL
+  frame that was never flushed, or a commit order that relied on the page
+  cache.
 
 `--check CMD` is what turns a run into a crash-consistency test: armory runs
 it once on the healthy machine, then after every branch. The command line
@@ -333,12 +349,16 @@ cycle, and send the caller `SIGKILL`. `short` changes the length argument
 **before** the call, because changing the return value after a write would not
 tear the write. No ptrace, seccomp, eBPF, FUSE or root is involved.
 
-Limits, stated plainly: v0.8 restores the checkpoint before the command and
-replays to the target; it does not fork mid-run. A `crash` is the process
-dying at a torn write, not the machine losing power — the rootfs is the
-machine's memory, so a true power cut needs a durable disk and a fresh boot
-(the next step). External input (stdin, the network) is not recorded, so a
-branch that needs it can diverge; armory reports that instead of hiding it.
+A run of the 50-file fixture (200 branches, 8 workers) took **9.0 s of branch
+wall time**: 50 crash, 100 corrupt, 50 survived, including 49 power-loss
+branches that rolled back to their last `fsync` point.
+
+Limits, stated plainly: the power-loss branch models the durable state at the
+last `fsync` by restoring that point and killing the process before it can
+redo the un-synced writes. It does not reboot from a separate durable block
+device (a data-disk power cut is the next step), and external input (stdin,
+the network) is not recorded, so a branch that needs it can diverge; armory
+reports that instead of hiding it.
 
 ## In a browser
 
@@ -394,10 +414,12 @@ v0.8. Known limits:
   return changes; it is used by `chaos`, not by `--fail`/`--policy`.
 - a traced artifact records from after boot: the boot's own syscalls are not in
   it.
-- `chaos` v0.8 replays from the command-boundary checkpoint; it does not fork
-  from a checkpoint in the middle of a running process. A crash is a process
-  `SIGKILL` at a torn write, not a whole-machine power cut; a true power-cut
-  test needs a durable data disk and a fresh boot, and is the next step.
+- `chaos` without `--points` replays from the command-boundary checkpoint.
+  With `--points` it forks from harvested `KW_TRAP_PARK` points and resumes
+  the original command on its detachable pty. Its power-loss branch restores
+  the point after the last `fsync` and kills the process before it can redo the
+  un-synced writes; a true power cut from a separate durable block device is
+  the next step.
 - `chaos` needs the kernel with the fault gate. Kernel builds are tied to the
   snapshot fingerprint, so a journal recorded on an older `kwtrace.wasm` must
   be re-recorded to be explored (old artifacts still restore with their old

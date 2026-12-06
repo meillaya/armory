@@ -124,7 +124,7 @@ struct kw_trap {
  * per-CPU storage. The slots are plain guest memory and are snapshotted with
  * the machine; the host clears the gate before taking a finding's snapshot.
  */
-#define KW_FAULT_VERSION	1
+#define KW_FAULT_VERSION	2
 #define KW_FAULT_RULES		16
 #define KW_FAULT_PATH		KW_TRACE_PATH
 #define KW_FAULT_COMM		16
@@ -151,6 +151,24 @@ struct kw_trap {
 #define KW_FAULT_F_PARK		1u	/* ask for a park cycle after the call */
 #define KW_FAULT_F_KILL		2u	/* force_sig(SIGKILL) after the call */
 
+/*
+ * The syscall classes a rule can watch: a single watch rule with
+ * KW_FAULT_IO_MASK parks after every I/O call, which is how `record --points`
+ * harvests mid-run checkpoints without 16 per-syscall rules.
+ */
+#define KW_FAULT_CLASS_OPEN	(1u << 0)
+#define KW_FAULT_CLASS_READ	(1u << 1)
+#define KW_FAULT_CLASS_WRITE	(1u << 2)
+#define KW_FAULT_CLASS_SYNC	(1u << 3)
+#define KW_FAULT_CLASS_META	(1u << 4)
+#define KW_FAULT_CLASS_DIR	(1u << 5)
+#define KW_FAULT_CLASS_NET	(1u << 6)
+#define KW_FAULT_CLASS_MMAP	(1u << 7)
+#define KW_FAULT_IO_MASK	(KW_FAULT_CLASS_OPEN | KW_FAULT_CLASS_READ | \
+				 KW_FAULT_CLASS_WRITE | KW_FAULT_CLASS_SYNC | \
+				 KW_FAULT_CLASS_META | KW_FAULT_CLASS_DIR | \
+				 KW_FAULT_CLASS_NET | KW_FAULT_CLASS_MMAP)
+
 struct kw_fault_rule {
 	s32 nr;			/* -1: every syscall */
 	u32 skip;		/* matching calls that pass before the first fault */
@@ -162,10 +180,10 @@ struct kw_fault_rule {
 	u32 shrink;		/* SHORT_RET: bytes to take off a positive return */
 	u32 match;		/* KW_FAULT_MATCH_* */
 	u32 flags;		/* KW_FAULT_F_* */
+	u32 class;		/* 0: any; else KW_FAULT_CLASS_* bits */
 	u32 seen;		/* kernel: matching calls */
 	u32 matched;		/* kernel: calls this rule faulted */
 	u32 overflow;		/* kernel: no pending slot (the call ran clean) */
-	u32 _pad;
 	u64 arg_value;		/* SET_ARG */
 	char comm[KW_FAULT_COMM];	/* "" = any; the task's comm */
 	char path[KW_FAULT_PATH];	/* "" = any; exact, prefix or glob */

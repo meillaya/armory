@@ -8,10 +8,12 @@ the kernel's `kw_fault` gate (`kernel/kwtrace.h`, `src/fault.mjs`).
 
 ```sh
 armory record run --kernel kernels/kwtrace.wasm --memory 256 \
+  --points --point-every 8 \
   --put ./mydb:/work/bin/mydb --setup 'mkdir -p /work' -- \
   '/work/bin/mydb write /work'
 
-armory chaos run --check '/work/bin/mydb check /work' --path '/work/**'
+armory chaos run --check '/work/bin/mydb check /work' --path '/work/**' \
+  --fault errno,short,crash,powerloss --max 200 --parallel 8
 armory chaos run --plan          # the same matrix, no VMs
 armory chaos run --list          # an existing report
 armory serve .
@@ -19,14 +21,32 @@ armory serve .
 
 ## A branch
 
-1. Restore the journal's checkpoint (default 0, before the command).
-2. Install one `kw_fault` rule: `(syscall, comm, path, skip, action)`.
-3. Run the recorded command with the rule on.
-4. Detach the rule, run `--check` (if given), classify the outcome.
-5. For `crash`/`corrupt`, snapshot the final machine (with the rule off) as
-   `chaos/findings/NNN.armory`, a delta against the checkpoint.
-6. Compare the branch's trace with the recording. `matched === 0` or a
-   mismatched target is `missed`, never a finding.
+`record --points` runs the command on a **detachable pty** and harvests
+`KW_TRAP_PARK` snapshots: after every `fsync`/`fdatasync` (the durable
+barrier) and after every N-th other I/O call. The command writes its output
+and a done/status marker to `/run/armory`, so the branch can tell when the
+original process has finished.
+
+With a point:
+
+1. Read the point artifact and decode it.
+2. Patch one `kw_fault` rule (or a power-loss kill rule) into the snapshot's
+   guest memory at the journal's `faultAddr`, before restoring it.
+3. Restore the point, reattach the command's detachable pty, and let the
+   **original** process continue to the target syscall.
+4. Poll the done marker; detach the rule; run `--check`; classify.
+5. For `crash`/`corrupt`, snapshot the final machine (rule off) as
+   `chaos/findings/NNN.armory`.
+
+Without a point (a journal recorded before `--points`, or a target before the
+first point), the branch restores the command-boundary checkpoint and runs the
+command, as before.
+
+A power-loss branch restores the point after the **last fsync before a target
+write** and patches a rule that skips the process's first syscall and kills it.
+The process never redoes the un-fsynced writes; the checker sees the durable
+state. This catches a missing fsync after a rename, an un-flushed WAL frame,
+or an ordering bug that only shows when the page cache is lost.
 
 The branches run in Node worker threads, one inline VM each, all restoring the
 same `SharedArrayBuffer` snapshot. The main thread writes every finding, so the
@@ -55,8 +75,11 @@ and reported as `hang`.
     {
       "id": "008",
       "target": { "traceIndex": 210, "nr": 64, "name": "write", "comm": "mydb", "path": "", "fdPath": "/work/a.db", "baselineRet": 4096 },
-      "fault": { "kind": "crash", "text": "write@before=short:2048+crash", "when": "enter", "action": 2, "shrink": 2048, "flags": ["park", "kill"] },
-      "checkpoint": { "index": 0, "events": 0 },
+      "fault": { "kind": "powerloss", "text": "powerloss:write", "when": "enter", "action": 1, "shrink": 0, "flags": ["kill"] },
+      "mode": "resume",
+      "artifact": "points/000.armory",
+      "point": { "index": 0, "events": 634, "sync": true },
+      "checkpoint": { "index": 0, "events": 634, "point": true },
       "skip": 1,
       "replayEvents": 210,
       "outcome": "crash",
@@ -101,12 +124,12 @@ A normal `armory/2` artifact:
 
 ## What is not deterministic
 
-The branch replays from the command boundary. Wall-clock and random reads are
-not taped in v0.8, and stdin/network are not recorded. A branch that diverges
-before the target is reported (`missed`/`diverged`); it is never counted as a
-finding. The fault is exact in the *call* it targets, not in an instruction
-offset. Exact mid-run forks and a true power-cut (a durable data disk and a
-fresh boot) are the next step.
+Wall-clock and random reads are not taped in v0.8, and stdin/network are not
+recorded. A branch that diverges before the target is reported
+(`missed`/`diverged`); it is never counted as a finding. The fault is exact in
+the *call* it targets, not in an instruction offset. The power-loss branch
+uses the in-memory root's last-fsync point; a true power cut from a durable
+block device is the next step.
 
 ## Security
 

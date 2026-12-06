@@ -56,7 +56,7 @@ export const syscallName = (nr) => SYSCALLS[nr] ?? `syscall${nr}`;
  * Attach to a booted kernel (a KernelInstance or its inner Kernel) and start
  * reading its syscall rings. Returns a reader; call drain() as the guest runs.
  */
-export function attachTrace(vm, { onlyNr = -1, filterTgid = 0, exits = true } = {}) {
+export function attachTrace(vm, { onlyNr = -1, filterTgid = 0, exits = true, keepTail = false } = {}) {
 	const kernel = vm?.kernel ?? vm;
 	const memory = kernel?.memory;
 	const exports = kernel?.exports;
@@ -65,11 +65,11 @@ export function attachTrace(vm, { onlyNr = -1, filterTgid = 0, exits = true } = 
 	if (!(g instanceof WebAssembly.Global)) {
 		throw new Error("trace: this kernel has no kw_trace (build the traced kernel)");
 	}
-	return new TraceReader(memory, Number(g.value), { onlyNr, filterTgid, exits });
+	return new TraceReader(memory, Number(g.value), { onlyNr, filterTgid, exits, keepTail });
 }
 
 export class TraceReader {
-	constructor(memory, addr, { onlyNr, filterTgid, exits }) {
+	constructor(memory, addr, { onlyNr, filterTgid, exits, keepTail = false }) {
 		this.memory = memory;
 		this.addr = addr;
 		this.ringSize = 0;
@@ -87,10 +87,15 @@ export class TraceReader {
 		this.ringStride = this.view.getUint32(addr + HDR.ringStride, true);
 		this.ringsOff = this.view.getUint32(addr + HDR.ringsOff, true);
 		if (this.recSize < 232) throw new Error(`trace: record ${this.recSize} bytes, want 232`);
-		// Start from what the rings hold now: the boot's own syscalls are not ours.
-		for (let cpu = 0; cpu < this.nrRings; cpu++) {
-			const ring = this.#ring(cpu);
-			this.view.setUint32(ring + RING.tail, this.view.getUint32(ring + RING.head, true), true);
+		// Start from what the rings hold now: the boot's own syscalls are not
+		// ours. A resumed snapshot instead keeps its recorded tail, which is
+		// the point's count, so the records the restored machine writes right
+		// after the restore are not dropped.
+		if (!keepTail) {
+			for (let cpu = 0; cpu < this.nrRings; cpu++) {
+				const ring = this.#ring(cpu);
+				this.view.setUint32(ring + RING.tail, this.view.getUint32(ring + RING.head, true), true);
+			}
 		}
 		this.view.setInt32(addr + HDR.onlyNr, onlyNr, true);
 		this.view.setUint32(addr + HDR.filterTgid, filterTgid, true);

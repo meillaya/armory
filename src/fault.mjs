@@ -11,7 +11,7 @@
 // torn write becomes a crash before fsync.
 import { SYSCALLS } from "./syscalls.mjs";
 
-export const FAULT_VERSION = 1;
+export const FAULT_VERSION = 2;
 export const FAULT_RULES = 16;
 export const FAULT_PATH = 128;
 export const FAULT_COMM = 16;
@@ -42,9 +42,10 @@ const RULE = {
 	shrink: 28,
 	match: 32,
 	flags: 36,
-	seen: 40,
-	matched: 44,
-	overflow: 48,
+	class: 40,
+	seen: 44,
+	matched: 48,
+	overflow: 52,
 	argValue: 56,
 	comm: 64,
 	path: 80,
@@ -52,9 +53,20 @@ const RULE = {
 const RULE_SIZE = RULE.path + FAULT_PATH;
 
 export const WHEN = { enter: 0, exit: 1 };
-export const ACTION = { err: 1, setArg: 2, ret: 3, zero: 4, eintr: 5, shortRet: 6 };
+export const ACTION = { none: 0, err: 1, setArg: 2, ret: 3, zero: 4, eintr: 5, shortRet: 6 };
 export const MATCH = { exact: 0, prefix: 1, glob: 2 };
 export const FLAGS = { park: 1, kill: 2 };
+export const CLASS = {
+	open: 1 << 0,
+	read: 1 << 1,
+	write: 1 << 2,
+	sync: 1 << 3,
+	meta: 1 << 4,
+	dir: 1 << 5,
+	net: 1 << 6,
+	mmap: 1 << 7,
+	io: (1 << 8) - 1,
+};
 
 export const ERRNO = {
 	EPERM: 1,
@@ -179,7 +191,7 @@ export function parseFault(text, { comm = "", skip = 0, count = 1, flags: extraF
 	const colon = head.indexOf(":");
 	const nr = parseCall(colon < 0 ? head : head.slice(0, colon));
 	const { path, match } = parsePath(colon < 0 ? "" : head.slice(colon + 1));
-	const base = { nr, path, match, comm, skip, count, seen: 0, matched: 0, flags: extraFlags };
+	const base = { nr, path, match, comm, skip, count, class: 0, seen: 0, matched: 0, flags: extraFlags };
 
 	if (at < 0) {
 		return {
@@ -286,18 +298,28 @@ function kernelOf(vm) {
 	return kernel;
 }
 
+function viewOf(memory) {
+	if (memory instanceof WebAssembly.Memory) return new DataView(memory.buffer);
+	if (ArrayBuffer.isView(memory)) return new DataView(memory.buffer, memory.byteOffset, memory.byteLength);
+	throw new Error("fault: no guest memory");
+}
+
+function bytesOf(memory, at, length) {
+	if (memory instanceof WebAssembly.Memory) return new Uint8Array(memory.buffer, at, length);
+	return new Uint8Array(memory.buffer, memory.byteOffset + at, length);
+}
+
 /**
- * Write rules into a booted kernel's struct kw_fault. Returns a reader and an
- * `off()` that turns the gate off (the worker calls it before the checker and
- * before a finding snapshot, so the artifact does not re-inject the fault).
+ * Write rules into a kernel's struct kw_fault. `memory` is either a booted
+ * kernel's WebAssembly.Memory or a snapshot's Uint8Array; `address` is the
+ * value of the kernel's exported kw_fault global. The same writer serves a
+ * live gate and a snapshot that is patched before it is restored, so a resumed
+ * mid-run checkpoint starts with its fault already installed.
  */
-export function attachFault(vm, rules, { on = true } = {}) {
-	const kernel = kernelOf(vm);
-	const memory = kernel.memory;
-	const address = Number(kernel.exports.kw_fault.value);
+export function writeFault(memory, address, rules, { on = true } = {}) {
 	const list = rules.map((rule) => (typeof rule === "string" ? parseFault(rule) : rule));
 	if (list.length > FAULT_RULES) throw new Error(`fault: ${list.length} rules, the kernel takes ${FAULT_RULES}`);
-	const view = new DataView(memory.buffer);
+	const view = viewOf(memory);
 	const version = view.getUint32(address + HDR.version, true);
 	if (version !== FAULT_VERSION) throw new Error(`fault: kernel ABI ${version}, want ${FAULT_VERSION}`);
 	const ruleSize = view.getUint32(address + HDR.ruleSize, true);
@@ -321,21 +343,35 @@ export function attachFault(vm, rules, { on = true } = {}) {
 		view.setUint32(at + RULE.shrink, rule.shrink ?? 0, true);
 		view.setUint32(at + RULE.match, rule.match ?? MATCH.exact, true);
 		view.setUint32(at + RULE.flags, rule.flags ?? 0, true);
+		view.setUint32(at + RULE.class, rule.class ?? 0, true);
 		view.setUint32(at + RULE.seen, 0, true);
 		view.setUint32(at + RULE.matched, 0, true);
 		view.setUint32(at + RULE.overflow, 0, true);
 		view.setBigUint64(at + RULE.argValue, BigInt(rule.argValue ?? 0), true);
 		const comm = encoder.encode(rule.comm ?? "");
 		if (comm.length > FAULT_COMM - 1) throw new Error(`fault: the comm of rule ${index} is longer than ${FAULT_COMM - 1} bytes`);
-		new Uint8Array(memory.buffer, at + RULE.comm, FAULT_COMM).fill(0);
-		new Uint8Array(memory.buffer, at + RULE.comm, comm.length).set(comm);
+		bytesOf(memory, at + RULE.comm, FAULT_COMM).fill(0);
+		bytesOf(memory, at + RULE.comm, comm.length).set(comm);
 		const path = encoder.encode(rule.path ?? "");
 		if (path.length > FAULT_PATH - 1) throw new Error(`fault: the path of rule ${index} is longer than ${FAULT_PATH - 1} bytes`);
-		new Uint8Array(memory.buffer, at + RULE.path, FAULT_PATH).fill(0);
-		new Uint8Array(memory.buffer, at + RULE.path, path.length).set(path);
+		bytesOf(memory, at + RULE.path, FAULT_PATH).fill(0);
+		bytesOf(memory, at + RULE.path, path.length).set(path);
 	});
 	view.setUint32(address + HDR.on, on ? 1 : 0, true);
+	return { rules: list, address, ruleSize, rulesOff };
+}
 
+/**
+ * Write rules into a booted kernel. Returns a reader and an `off()` that turns
+ * the gate off (the worker calls it before the checker and before a finding
+ * snapshot, so the artifact does not re-inject the fault).
+ */
+export function attachFault(vm, rules, { on = true } = {}) {
+	const kernel = kernelOf(vm);
+	const memory = kernel.memory;
+	const address = Number(kernel.exports.kw_fault.value);
+	const written = writeFault(memory, address, rules, { on });
+	const { rules: list, ruleSize, rulesOff } = written;
 	return {
 		rules: list,
 		address,
@@ -353,10 +389,58 @@ export function attachFault(vm, rules, { on = true } = {}) {
 				};
 			});
 		},
+		setSkip(index, skip) {
+			const view = new DataView(memory.buffer);
+			view.setUint32(address + rulesOff + index * ruleSize + RULE.skip, skip >>> 0, true);
+		},
 		off() {
 			new DataView(memory.buffer).setUint32(address + HDR.on, 0, true);
 		},
 	};
+}
+
+/**
+ * Read a fault gate that was patched into a snapshot and is now live in a
+ * restored kernel, without rewriting it. Used by the resume worker: the rule
+ * must be live before the first instruction, so it is patched into the
+ * snapshot rather than attached after the restore.
+ */
+export function inspectFault(vm, count = 1, address = null) {
+	const kernel = kernelOf(vm);
+	const memory = kernel.memory;
+	const addr = address ?? Number(kernel.exports.kw_fault.value);
+	const view = new DataView(memory.buffer);
+	const version = view.getUint32(addr + HDR.version, true);
+	if (version !== FAULT_VERSION) throw new Error(`fault: kernel ABI ${version}, want ${FAULT_VERSION}`);
+	const ruleSize = view.getUint32(addr + HDR.ruleSize, true);
+	const rulesOff = view.getUint32(addr + HDR.rulesOff, true);
+	return {
+		address: addr,
+		read() {
+			const current = new DataView(memory.buffer);
+			return Array.from({ length: count }, (_, index) => {
+				const at = addr + rulesOff + index * ruleSize;
+				return {
+					seen: current.getUint32(at + RULE.seen, true),
+					matched: current.getUint32(at + RULE.matched, true),
+					overflow: current.getUint32(at + RULE.overflow, true),
+				};
+			});
+		},
+		off() {
+			new DataView(memory.buffer).setUint32(addr + HDR.on, 0, true);
+		},
+	};
+}
+
+/**
+ * Install a fault rule into a decoded snapshot before it is restored. The
+ * snapshot's guest memory is the kernel's linear memory, so the rule is live
+ * before the resumed process runs its first instruction.
+ */
+export function patchFault(snapshot, address, rules, { on = true } = {}) {
+	if (!snapshot?.memory) throw new Error("fault: the snapshot has no memory");
+	return writeFault(snapshot.memory, address, rules, { on });
 }
 
 /** Turn the gate off without writing rules (safe on a kernel that has it). */

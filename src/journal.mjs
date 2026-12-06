@@ -21,12 +21,16 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { createKernel, decodeSnapshot, encodeSnapshot, fetchDistro, nodeFs } from "unkernel";
 
 import { readArtifact, writeArtifact } from "./artifact.mjs";
+import { ACTION, CLASS, FLAGS, WHEN, attachFault } from "./fault.mjs";
 import { ChunkStore, sha256 } from "./store.mjs";
 import { attachTrace } from "./trace.mjs";
 import { attachTrap, parseRule } from "./trap.mjs";
 import { serveClock } from "./clock.mjs";
+import { SYSCALLS } from "./syscalls.mjs";
 
 export const JOURNAL_FORMAT = "armory/journal/1";
+export const POINT_DIR = "points";
+export const WRAP_DIR = "/run/armory";
 
 /** WASM_IRQ_SNAPSHOT (the kernel's asm/irq.h and the host SDK agree). */
 const IRQ_SNAPSHOT = 8;
@@ -58,6 +62,18 @@ async function distroImage(name) {
 	return await fetchDistro(name);
 }
 
+const SYNC_NRS = new Set(Object.entries(SYSCALLS)
+	.filter(([, name]) => name === "fsync" || name === "fdatasync" || name === "syncfs")
+	.map(([nr]) => Number(nr)));
+
+/** Run the command with its stdio in files and a done/status marker. */
+function wrapCommand(command) {
+	// The ready marker lets the host attach the park watch only after the
+	// exec session's own shell startup is over: a checkpoint taken before the
+	// command starts would restore a shell, not the command.
+	return `mkdir -p ${WRAP_DIR}; : >${WRAP_DIR}/ready; sleep 1; ( ${command} ) </dev/null >${WRAP_DIR}/out 2>${WRAP_DIR}/err; echo $? >${WRAP_DIR}/status; : >${WRAP_DIR}/done`;
+}
+
 /**
  * Boot the traced kernel, run `command`, and write a journal of it: one
  * checkpoint every `every` syscall records (plus one before the command and one
@@ -65,9 +81,12 @@ async function distroImage(name) {
  */
 export async function record(
 	dir,
-	{ command, every = 1000, memory = 512, cpus = 1, setup, kernel, distro = "none", store, timeoutMs = 600_000, maxCheckpoints = 64, breaks = [], puts = [] } = {},
+	{ command, every = 1000, memory = 512, cpus = 1, setup, kernel, distro = "none", store, timeoutMs = 600_000, maxCheckpoints = 64, breaks = [], puts = [], points = false, pointEvery = 16, pointComm = "" } = {},
 ) {
 	if (!command) throw new Error("record needs a command");
+	if (points && breaks.length) throw new Error("--points and --break cannot be combined: the park waiter is single");
+	if (!Number.isSafeInteger(Number(pointEvery)) || Number(pointEvery) < 1) throw new Error("--point-every must be a positive integer");
+	const pointStep = Number(pointEvery);
 	const out = resolve(dir);
 	if (await exists(join(out, JOURNAL_FILE))) throw new Error(`${out}: ${JOURNAL_FILE} already exists (pick another directory)`);
 	const snapdir = join(out, "snapshots");
@@ -208,9 +227,80 @@ export async function record(
 		writes = writes.then(() => writeFile(file, encoded)).catch((error) => failures.push(`writing checkpoint ${index}: ${error?.message ?? error}`));
 	};
 
+	// `--points` harvests mid-run snapshots at KW_TRAP_PARK. The sync rule
+	// parks after every fsync/fdatasync (the durable barrier a power-loss branch
+	// rolls back to); the I/O rule parks after every N-th other I/O call. Each
+	// park is a consistent point with the command's process still in the
+	// machine, so a branch can patch its rule into the snapshot and resume it.
+	const pointDir = join(out, POINT_DIR);
+	if (points) await mkdir(pointDir, { recursive: true });
+	let pointWatch = null;
+	let pointArmed = null;
+	let pointStopping = true;
+	let pointIndex = 0;
+	let pointWrites = Promise.resolve();
+	const pointsMeta = [];
+	const faultAddr = points ? Number(vm.kernel?.exports?.kw_fault?.value ?? 0) : null;
+
+	const armPoint = () => {
+		if (!points || pointStopping) return;
+		pointArmed = armSnapshot(vm, {
+			dropCaches: false,
+			commit: (snapshot) => {
+				const batch = drain();
+				const encoded = encodeSnapshot(snapshot);
+				const index = pointIndex++;
+				const raw = join(pointDir, `${String(index).padStart(3, "0")}.snap`);
+				pointsMeta.push({
+					index,
+					events: total,
+					guestMs: Math.round(snapshot.monotonicMs),
+					raw,
+					bytes: encoded.length,
+					sync: batch.some((event) => event.kind === "exit" && SYNC_NRS.has(event.nr)),
+				});
+				pointWrites = pointWrites
+					.then(() => writeFile(raw, encoded))
+					.catch((failure) => failures.push(`writing point ${index}: ${failure?.message ?? failure}`));
+			},
+			hold: () => {
+				const io = pointWatch.read()[1];
+				pointWatch.setSkip(1, (io?.seen ?? 0) + pointStep - 1);
+				return "continue";
+			},
+		}).catch(() => {});
+		pointArmed.then(() => {
+			if (!pointStopping) armPoint();
+		});
+	};
+
+	const startPoints = () => {
+		if (!points || pointWatch) return;
+		pointWatch = attachFault(vm, [
+			{ nr: -1, comm: pointComm, when: WHEN.exit, action: ACTION.none, class: CLASS.sync, flags: FLAGS.park, count: 0 },
+			{ nr: -1, comm: pointComm, when: WHEN.exit, action: ACTION.none, class: CLASS.io, flags: FLAGS.park, count: 0, skip: pointStep - 1 },
+		]);
+		pointStopping = false;
+		armPoint();
+	};
+
+	const stopPoints = async () => {
+		if (!points) return;
+		pointStopping = true;
+		pointWatch?.off();
+		if (pointArmed) vm.kernel.snapshotWaiter = null;
+		await Promise.race([pointArmed?.catch(() => {}), new Promise((done) => setTimeout(done, 500))]);
+		await pointWrites;
+	};
+
 	const timer = setInterval(() => {
 		if (stopping) return;
 		const batch = drain();
+		if (points) {
+			if (!pointWatch && batch.some((event) => event.kind === "enter" && event.name === `${WRAP_DIR}/ready`))
+				startPoints();
+			return;
+		}
 		for (let i = 0; i < breakRules.length; i++) {
 			if (fired.has(i)) continue;
 			const rule = breakRules[i];
@@ -290,14 +380,53 @@ export async function record(
 			armed = null;
 		}
 	}
-	try {
-		result = await vm.exec("sh", ["-c", command], { timeout: timeoutMs });
-	} catch (failure) {
-		error = failure?.message ?? String(failure);
+	if (points) {
+		// A detachable pty, not an exec session: the command must survive the
+		// vsock reset a snapshot restore performs, or a mid-run branch would
+		// restore a machine whose command had been hung up. The wrapper's own
+		// stdio is in files; the pty only carries the session.
+		try {
+			const pty = await vm.spawn("sh", ["-c", wrapCommand(command)], {
+				detachable: true,
+				detachTimeout: Math.max(timeoutMs, 600_000),
+			});
+			const pump = (async () => {
+				try {
+					for await (const chunk of pty.output) void chunk;
+				} catch {}
+			})();
+			let timer;
+			try {
+				const ended = await Promise.race([
+					pty.ended,
+					new Promise((_, reject) => {
+						timer = setTimeout(() => reject(new Error("the command timed out")), timeoutMs);
+					}),
+				]);
+				result = { exitCode: ended?.exitCode ?? null, signal: null, stdout: "", stderr: "", durationMs: null };
+			} catch (failure) {
+				error = failure?.message ?? String(failure);
+				try {
+					pty.kill("KILL");
+				} catch {}
+			} finally {
+				clearTimeout(timer);
+				await pump;
+			}
+		} catch (failure) {
+			error = failure?.message ?? String(failure);
+		}
+	} else {
+		try {
+			result = await vm.exec("sh", ["-c", command], { timeout: timeoutMs });
+		} catch (failure) {
+			error = failure?.message ?? String(failure);
+		}
 	}
 
 	stopping = true;
 	clearInterval(timer);
+	await stopPoints();
 	if (armed && !breakTaken) vm.kernel.snapshotWaiter = null;
 	const rest = drain();
 	for (let i = 0; i < breakRules.length; i++) {
@@ -323,6 +452,25 @@ export async function record(
 		await checkpoint(); // the state after the command
 	} catch (failure) {
 		failures.push(`final checkpoint: ${failure?.message ?? failure}`);
+	}
+	if (points) {
+		// The wrapper's stdout/stderr went to files so a resumed mid-run
+		// process keeps a working stdout after a restore; read the command's
+		// own status and output back for the journal.
+		try {
+			const status = await vm.exec("sh", ["-c", `cat ${WRAP_DIR}/status 2>/dev/null || echo 1`]);
+			const out = await vm.exec("sh", ["-c", `cat ${WRAP_DIR}/out 2>/dev/null`]);
+			const err = await vm.exec("sh", ["-c", `cat ${WRAP_DIR}/err 2>/dev/null`]);
+			result = {
+				exitCode: Number(status.stdout.trim()) || 0,
+				signal: null,
+				stdout: out.stdout,
+				stderr: err.stdout,
+				durationMs: result?.durationMs ?? null,
+			};
+		} catch (failure) {
+			failures.push(`reading the wrapped command: ${failure?.message ?? failure}`);
+		}
 	}
 	const dropped = reader.dropped;
 	if (dropped > 0) warnings.push(`${dropped} records were dropped: lower --every or grow the rings (kernel/kwtrace.h)`);
@@ -367,6 +515,49 @@ export async function record(
 		}
 	}
 
+	// Mid-run parks become ordinary chunked artifacts too. They are not deltas:
+	// the snapshot length changes as free pages come and go, and the store
+	// already shares every unchanged 256 KiB chunk with the checkpoint.
+	const pointsStored = [];
+	for (const point of pointsMeta) {
+		const artifact = join(pointDir, `${String(point.index).padStart(3, "0")}.armory`);
+		try {
+			const encoded = await readFile(point.raw);
+			const header = await writeArtifact(artifact, {
+				snapshot: encoded,
+				store: chunkStore,
+				meta: {
+					kernel: kernelMeta,
+					distro,
+					cpus,
+					memory,
+					point: {
+						index: point.index,
+						events: point.events,
+						guestMs: point.guestMs,
+						sync: point.sync,
+					},
+					note: `point ${point.index}: ${point.events} syscall records${point.sync ? " after fsync" : ""}`,
+				},
+			});
+			pointsStored.push({
+				index: point.index,
+				events: point.events,
+				guestMs: point.guestMs,
+				sync: point.sync,
+				artifact: relative(out, artifact),
+				bytes: point.bytes,
+				chunks: header.snapshot.chunks?.length ?? 0,
+				sha256: header.snapshot.sha256,
+				artifactBytes: (await stat(artifact)).size,
+			});
+		} catch (error) {
+			failures.push(`point ${point.index}: ${error?.message ?? error}`);
+		} finally {
+			await rm(point.raw, { force: true }).catch(() => {});
+		}
+	}
+
 	const traceFile = join(out, "trace.jsonl");
 	const traceBytes = Buffer.from(events.map((event) => JSON.stringify(event)).join("\n") + (events.length ? "\n" : ""), "utf8");
 	await writeFile(traceFile, traceBytes);
@@ -386,6 +577,16 @@ export async function record(
 		events: total,
 		dropped,
 		checkpoints: stored,
+		points: pointsStored,
+		faultAddr,
+		pointEvery: points ? pointStep : null,
+		wrap: points ? {
+			done: `${WRAP_DIR}/done`,
+			status: `${WRAP_DIR}/status`,
+			out: `${WRAP_DIR}/out`,
+			err: `${WRAP_DIR}/err`,
+			wrapped: wrapCommand(command),
+		} : null,
 		trace: { records: events.length, file: "trace.jsonl", bytes: traceBytes.length, sha256: sha256(traceBytes) },
 		result: result
 			? { exitCode: result.exitCode, signal: result.signal ?? null, stdout: result.stdout, stderr: result.stderr, durationMs: result.durationMs ?? null }

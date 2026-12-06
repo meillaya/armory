@@ -89,3 +89,52 @@ test("the planner skips to the second write", { timeout: 600_000, skip }, async 
 	assert.equal(writes.length, 2, `planned ${writes.length} writes`);
 	assert.deepEqual(writes.map((branch) => branch.skip).sort(), [0, 1]);
 });
+
+test("a mid-run point resumes the command, and a power loss rolls back to the last fsync", { timeout: 600_000, skip }, async () => {
+	const home = await mkdtemp(join(tmpdir(), "armory-chaos-points-"));
+	const store = new ChunkStore(join(home, "store"));
+	const dir = join(home, "run");
+	await record(dir, {
+		command: "/work/bin/chaosdb write /work",
+		setup: "mkdir -p /work",
+		every: 100_000,
+		memory: 256,
+		kernel,
+		store,
+		points: true,
+		pointEvery: 8,
+		puts: [`${fixture}:/work/bin/chaosdb`],
+		timeoutMs: 120_000,
+	});
+	const { journal } = await readJournal(dir);
+	assert.ok(journal.points?.length > 0, "no mid-run points were harvested");
+	assert.ok(journal.points.some((point) => point.sync), "no point after an fsync");
+	assert.ok(journal.faultAddr > 0, "the journal has no kw_fault address");
+	assert.ok(journal.wrap?.done, "the journal has no command done marker");
+
+	const result = await runChaos(dir, {
+		check: "/work/bin/chaosdb check /work",
+		paths: ["/work/**"],
+		faults: ["powerloss", "errno", "crash"],
+		max: 40,
+		parallel: 2,
+		kernel,
+		store,
+		timeoutMs: 120_000,
+	});
+	const resumed = result.report.branches.filter((branch) => branch.mode === "resume");
+	assert.ok(resumed.length > 0, "no branch used a mid-run point");
+	const loss = result.report.branches.find((branch) => branch.kind === "powerloss");
+	assert.ok(loss, "no power-loss branch was planned");
+	assert.equal(loss.outcome, "corrupt");
+	assert.ok(loss.point?.sync, "the power-loss branch did not start after an fsync");
+	assert.ok(loss.finding, JSON.stringify(loss));
+
+	const replay = await fire(join(dir, loss.finding.artifact), {
+		count: 1,
+		command: "/work/bin/chaosdb check /work",
+		store,
+	});
+	assert.equal(replay.runs[0].error, undefined, replay.runs[0].error);
+	assert.match(replay.runs[0].stdout + replay.runs[0].stderr, /CORRUPT/, "the power-loss finding did not restore damaged");
+});

@@ -36,6 +36,7 @@ Usage:
   armory serve [ARTIFACT|DIR] [--port N] [--host HOST] [--store DIR] [--kernel FILE]
   armory record DIR [--every N] [--max-checkpoints N] [--memory MiB] [--cpus N]
                     [--setup CMD] [--put HOSTFILE:GUESTPATH[:MODE]]
+                    [--points] [--point-every N] [--point-comm NAME]
                     [--kernel FILE] [--distro NAME] [--store DIR] -- COMMAND
   armory rewind DIR [--list] [--at N] [--trace] [--fail RULE] [--redirect RULE]
                     [--json] [--kernel FILE] -- [COMMAND]
@@ -88,11 +89,20 @@ clock values the recording saw, so a command that reads the clock replays
 exactly.
 
 chaos (alias fuzz) turns a recorded run into a fault matrix: it finds the I/O
-calls, replays each one from the journal's checkpoint with a kw_fault rule,
-and reports crashes, failed checks and missed faults. --check runs a checker
-after each branch; a corrupt result is a finding. A finding is a normal
-.armory artifact under chaos/findings/, so serve can open it in the tab and
-fire can run it from the command line.
+calls, replays each one with a kw_fault rule, and reports crashes, failed
+checks and missed faults. --fault picks errno, short, crash, eintr,
+post-error or powerloss. --check runs a checker after each branch; a corrupt
+result is a finding. A finding is a normal .armory artifact under
+chaos/findings/, so serve can open it in the tab and fire can run it from the
+command line.
+
+record --points harvests mid-run snapshots at KW_TRAP_PARK: one after every
+fsync and one every --point-every I/O calls. The command runs on a detachable
+pty with its output and a done/status marker in /run/armory, so a chaos branch
+can restore a nearby point and resume the original process instead of replaying
+from the start. A powerloss branch restores the point after the last fsync
+before a write, kills the process before it can redo the lost writes, and runs
+the checker against the durable state.
 
 --fail RULE makes a syscall answer an error instead of running: RULE is
 SYSCALL[:PATH][=ERRNO], for example openat:/etc/passwd=EACCES, openat=ENOENT
@@ -392,6 +402,9 @@ async function cmdRecord(values, positionals) {
 		maxCheckpoints: Number(values["max-checkpoints"]),
 		breaks: values.break ?? [],
 		puts: values.put ?? [],
+		points: !!values.points,
+		pointEvery: Number(values["point-every"]),
+		pointComm: values["point-comm"] ?? "",
 	});
 	const journal = result.journal;
 	if (values.json) {
@@ -405,6 +418,7 @@ async function cmdRecord(values, positionals) {
 	if (journal.result) console.log(`  command     exit ${journal.result.exitCode}`);
 	if (journal.error) console.log(`  command     failed: ${journal.error}`);
 	for (const put of journal.puts ?? []) console.log(`  put         ${put.host} -> ${put.guest} (${put.mode}, ${put.sha256.slice(0, 12)})`);
+	if (journal.points?.length) console.log(`  points      ${journal.points.length} mid-run park checkpoint${journal.points.length === 1 ? "" : "s"} (${journal.points.filter((point) => point.sync).length} after fsync)`);
 	console.log(`  checkpoints ${journal.checkpoints.length}`);
 	for (const entry of journal.checkpoints) {
 		const inherited = entry.inherited ? ` (${entry.inherited} chunks inherited)` : "";
@@ -694,6 +708,9 @@ async function main() {
       data: { type: "string" },
   setup: { type: "string" },
       put: { type: "string", multiple: true },
+      points: { type: "boolean", default: false },
+      "point-every": { type: "string", default: "16" },
+      "point-comm": { type: "string", default: "" },
       cpus: { type: "string", default: "1" },
       note: { type: "string" },
       count: { type: "string", short: "n", default: "4" },

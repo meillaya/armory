@@ -263,6 +263,56 @@ static bool kw_fault_path_match(const struct kw_fault_rule *rule,
 	}
 }
 
+/* The I/O class of a syscall, for a watch rule's KW_FAULT_IO_MASK. */
+static u32 kw_fault_class(long nr)
+{
+	switch (nr) {
+	case __NR_openat:
+	case __NR_openat2:
+	case __NR_execve:
+	case __NR_execveat:
+	case __NR_faccessat:
+	case __NR_faccessat2:
+	case __NR_statx:
+	case __NR_newfstatat:
+		return KW_FAULT_CLASS_OPEN;
+	case __NR_read:
+	case __NR_pread64:
+	case __NR_readv:
+		return KW_FAULT_CLASS_READ;
+	case __NR_write:
+	case __NR_pwrite64:
+	case __NR_writev:
+		return KW_FAULT_CLASS_WRITE;
+	case __NR_fsync:
+	case __NR_fdatasync:
+	case __NR_sync:
+	case __NR_syncfs:
+		return KW_FAULT_CLASS_SYNC;
+	case __NR_renameat:
+	case __NR_renameat2:
+	case __NR_unlinkat:
+	case __NR_mkdirat:
+	case __NR_linkat:
+	case __NR_symlinkat:
+	case __NR_ftruncate:
+	case __NR_fallocate:
+		return KW_FAULT_CLASS_META;
+	case __NR_getdents64:
+		return KW_FAULT_CLASS_DIR;
+	case __NR_connect:
+	case __NR_sendto:
+	case __NR_recvfrom:
+	case __NR_sendmsg:
+	case __NR_recvmsg:
+		return KW_FAULT_CLASS_NET;
+	case __NR_mmap:
+		return KW_FAULT_CLASS_MMAP;
+	default:
+		return 0;
+	}
+}
+
 /*
  * Claim a pending slot for an exit action. A task can migrate between the
  * syscall's entry and exit, so the slot is global and found by pid + nr on the
@@ -321,6 +371,8 @@ bool kw_fault_enter(struct pt_regs *regs, long nr)
 			continue;
 		if (rule->comm[0] &&
 		    strncmp(rule->comm, current->comm, KW_FAULT_COMM))
+			continue;
+		if (rule->class && !(kw_fault_class(nr) & rule->class))
 			continue;
 		if (!kw_fault_path_match(rule, path))
 			continue;

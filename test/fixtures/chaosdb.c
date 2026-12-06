@@ -7,8 +7,10 @@
  *
  *   chaosdb write DIR   two records, a.db and b.db, each write+fsync+rename
  *   chaosdb write2 DIR  two records in a.db, for the nth-write tests
+ *   chaosdb loop DIR N  N records, f0.db .. f<N-1>.db (the 200-branch demo)
  *   chaosdb check DIR   verify both files; exit 1 and print CORRUPT on damage
  *   chaosdb check2 DIR  verify the two records write2 left in a.db
+ *   chaosdb checkloop DIR N  verify the N files loop wrote
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -182,6 +184,39 @@ static int check2(const char *dir)
 	return 0;
 }
 
+
+static int command_loop(const char *dir, int count)
+{
+	char name[64];
+	char tmp[64];
+	int i;
+
+	for (i = 0; i < count; i++) {
+		snprintf(name, sizeof(name), "f%d.db", i);
+		snprintf(tmp, sizeof(tmp), "f%d.tmp", i);
+		if (write_record(dir, name, tmp, (uint32_t)i) < 0)
+			return 1;
+	}
+	printf("wrote %d records\n", count);
+	return 0;
+}
+
+static int command_checkloop(const char *dir, int count)
+{
+	char name[64];
+	int i;
+	int rc = 0;
+
+	for (i = 0; i < count; i++) {
+		snprintf(name, sizeof(name), "f%d.db", i);
+		if (check_file(dir, name) < 0)
+			rc = 1;
+	}
+	if (rc == 0)
+		printf("ok\n");
+	return rc;
+}
+
 static int command_write2(const char *dir)
 {
 	char path[512];
@@ -219,7 +254,7 @@ int main(int argc, char **argv)
 	int rc;
 
 	if (argc < 3) {
-		fprintf(stderr, "usage: chaosdb write|write2|check DIR\n");
+		fprintf(stderr, "usage: chaosdb write|write2|loop|check|check2|checkloop DIR [N]\n");
 		return 2;
 	}
 	command = argv[1];
@@ -237,6 +272,20 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(command, "write2"))
 		return command_write2(dir);
+	if (!strcmp(command, "loop")) {
+		if (argc < 4) {
+			fprintf(stderr, "chaosdb: loop DIR N\n");
+			return 2;
+		}
+		return command_loop(dir, atoi(argv[3]));
+	}
+	if (!strcmp(command, "checkloop")) {
+		if (argc < 4) {
+			fprintf(stderr, "chaosdb: checkloop DIR N\n");
+			return 2;
+		}
+		return command_checkloop(dir, atoi(argv[3]));
+	}
 	if (!strcmp(command, "check")) {
 		rc = 0;
 		if (check_file(dir, "a.db") < 0)

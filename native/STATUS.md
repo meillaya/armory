@@ -86,11 +86,37 @@ The ABI spec is in `native/docs/abi.md` (84 imports, WASI layouts, Asyncify
 contract, snapshot/park/restore, vsock/kwtty/pty, GPL boundary, verification
 ledger). It confirms the empty-table rule and the `start_unwind` stop snapshot.
 
+## The browser and the pty protocol are in
+
+- **Browser Asyncify host**: `web/asyncify/` (delegated) loads the 33 MB
+  Asyncify kernel, decodes `armory/2`/`KWSNAP1`, copies the snapshot after
+  instantiate, provides all 84 imports and the Asyncify task table, and runs
+  the shell. `node web/asyncify/test-node.mjs` PASSES in **4.7 s**: boot (450
+  switches), native restore, and the Node checkpoint, each running
+  `echo ...; uname -r` -> `7.3.4+`. `node web/asyncify/browser-test.mjs`
+  PASSES in **13.3 s** on headless Chrome 158: native, Node (through
+  `/chunk`), and fresh boot all run `browser-*` + `7.3.4+`. The first
+  switch matches the Wasmtime host exactly (`0xee700 -> 0x1045d80`,
+  saved 5,324 B, arena 0xbe00000). `node web/asyncify/serve.mjs` serves the
+  demo at http://127.0.0.1:8765/.
+- **vsock/kwtty protocol**: `native/crates/armory-host-abi` (delegated; 28
+  tests, clippy/fmt clean) implements the vsock state machine, the kwtty
+  spawn/exec/detachable-pty protocol, the `ttys` snapshot shape, and the 9p
+  mount/--put planning API. The Wasmtime glue (the five vsock imports, IRQ 6,
+  the poll between guest entries, vsock/ttys in snapshots, attach on restore)
+  is not wired yet; PROTOCOL.md documents it. The 9p wire server and the host
+  commands are documented TODOs.
+
 ## What remains
 
-- **vsock / kwtty / detachable pty** (the ABI spec §5): needed for `vm.exec`,
-  `record --points`'s wrapper, `fire`/`chaos` point restore, and 9p `--put`.
-  Largest host surface left.
+- **Host vsock glue**: wire `armory-host-abi` into `armory-wasm` (the five
+  imports, IRQ 6, liveness polling, snapshot/restore of `devices.vsock` and
+  `ttys`), then native `vm.exec`/detachable pty and `record --points`.
+- **Native `armory chaos`**: the branch Session is ready (`Session::branch`:
+  CoW image, fault patch, console command/checker, stop marker, finding
+  snapshot); the CLI, the report, and the 200-branch fan-out are not wired.
+  The console command-boundary path avoids vsock; the point/power-loss
+  branches need the pty glue.
 - **Native CLI**: `armory fire` (restore + console command), `serve`, then
   `record`/`chaos`. The current spike binary is the host prototype.
 - **Browser Asyncify host**: the user chose "Asyncify everywhere"; native

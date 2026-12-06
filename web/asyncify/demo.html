@@ -1,0 +1,167 @@
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>armory · Asyncify host</title>
+		<style>
+			:root {
+				color-scheme: dark;
+				--bg: #0d1117;
+				--panel: #161b22;
+				--line: #30363d;
+				--text: #e6edf3;
+				--muted: #8b949e;
+				--accent: #58a6ff;
+				--good: #3fb950;
+				--warn: #d29922;
+				--bad: #f85149;
+			}
+			* { box-sizing: border-box; }
+			html, body { height: 100%; }
+			body {
+				margin: 0;
+				background: var(--bg);
+				color: var(--text);
+				font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+				display: flex;
+				flex-direction: column;
+			}
+			header {
+				padding: 14px 18px 10px;
+				border-bottom: 1px solid var(--line);
+				background: var(--panel);
+			}
+			h1 { margin: 0 0 2px; font-size: 17px; font-weight: 600; }
+			.sub { color: var(--muted); font-size: 12.5px; }
+			.sub code { color: var(--text); }
+			main {
+				flex: 1;
+				min-height: 0;
+				display: grid;
+				grid-template-columns: minmax(0, 1fr) 320px;
+			}
+			@media (max-width: 900px) {
+				main { grid-template-columns: minmax(0, 1fr); }
+				aside { display: none; }
+			}
+			.terminal {
+				display: flex;
+				flex-direction: column;
+				min-height: 0;
+				padding: 12px 14px;
+				gap: 10px;
+			}
+			.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+			button {
+				appearance: none;
+				border: 1px solid var(--line);
+				background: #21262d;
+				color: var(--text);
+				padding: 7px 11px;
+				border-radius: 7px;
+				font: inherit;
+				font-size: 13px;
+				cursor: pointer;
+			}
+			button:hover:not(:disabled) { border-color: var(--accent); }
+			button.primary { background: #1f6feb; border-color: #1f6feb; }
+			button.primary:hover:not(:disabled) { background: #2f81f7; }
+			button:disabled { opacity: 0.45; cursor: default; }
+			#status { color: var(--muted); font-size: 12.5px; min-height: 1.3em; }
+			#status .good { color: var(--good); }
+			#status .warn { color: var(--warn); }
+			#status .bad { color: var(--bad); }
+			.prompt-row { display: flex; gap: 8px; }
+			#command {
+				flex: 1;
+				background: #0b0f14;
+				border: 1px solid var(--line);
+				border-radius: 7px;
+				color: var(--text);
+				padding: 8px 10px;
+				font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+			}
+			#command:focus { outline: 1px solid var(--accent); }
+			#console {
+				flex: 1;
+				min-height: 220px;
+				margin: 0;
+				padding: 12px;
+				overflow: auto;
+				border: 1px solid var(--line);
+				border-radius: 8px;
+				background: #05080c;
+				color: #d6e2f0;
+				font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+				white-space: pre-wrap;
+				word-break: break-word;
+			}
+			#console .hostline { color: var(--muted); }
+			aside {
+				border-left: 1px solid var(--line);
+				background: var(--panel);
+				padding: 12px 14px;
+				overflow: auto;
+			}
+			aside h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 0 0 6px; }
+			#facts { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; font-size: 12.5px; margin: 0 0 16px; }
+			#facts dt { color: var(--muted); }
+			#facts dd { margin: 0; overflow-wrap: anywhere; }
+			#log {
+				margin: 0;
+				color: var(--muted);
+				font: 11.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+				white-space: pre-wrap;
+				max-height: 48vh;
+				overflow: auto;
+			}
+			.bar { height: 3px; background: #0b0f14; border-radius: 2px; overflow: hidden; }
+			.bar > div { height: 100%; width: 0%; background: var(--accent); transition: width 120ms linear; }
+			.hint { color: var(--muted); font-size: 12px; }
+		</style>
+	</head>
+	<body>
+		<header>
+			<h1>armory · Asyncify host <span class="sub">(browser prototype)</span></h1>
+			<div class="sub">
+				The v2 kernel transformed with <code>wasm-opt --asyncify</code>, the 84 imports, the task table and
+				KWSNAP1 restore in plain JS — no JSPI, no <code>WebAssembly.Suspending</code>.
+			</div>
+		</header>
+		<main>
+			<section class="terminal">
+				<div class="controls">
+					<button id="btn-boot" class="primary" type="button">boot</button>
+					<button id="btn-restore-native" type="button">restore native</button>
+					<button id="btn-restore-node" type="button">restore node</button>
+					<button id="btn-run" type="button" disabled>run command</button>
+				</div>
+				<div class="prompt-row">
+					<input id="command" type="text" spellcheck="false" autocomplete="off" placeholder="echo hello; uname -r" value="echo hello; uname -r" disabled />
+				</div>
+				<div class="bar"><div id="progress"></div></div>
+				<div id="status">idle — pick a machine. Serve this page with <code>node web/asyncify/serve.mjs</code>.</div>
+				<pre id="console" aria-live="polite"></pre>
+			</section>
+			<aside>
+				<h2>machine</h2>
+				<dl id="facts">
+					<dt>mode</dt><dd id="fact-mode">—</dd>
+					<dt>phase</dt><dd id="fact-phase">—</dd>
+					<dt>exit</dt><dd id="fact-exit">—</dd>
+					<dt>switches</dt><dd id="fact-switches">—</dd>
+					<dt>tasks</dt><dd id="fact-tasks">—</dd>
+					<dt>memory</dt><dd id="fact-memory">—</dd>
+					<dt>arena</dt><dd id="fact-arena">—</dd>
+					<dt>snapshot</dt><dd id="fact-snapshot">—</dd>
+					<dt>release</dt><dd id="fact-release">—</dd>
+				</dl>
+				<h2>host log</h2>
+				<pre id="log"></pre>
+			</aside>
+		</main>
+		<script type="module" src="./demo.mjs"></script>
+	</body>
+</html>

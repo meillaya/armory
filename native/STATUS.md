@@ -111,6 +111,11 @@ ledger). It confirms the empty-table rule and the `start_unwind` stop snapshot.
 
 - **Host vsock glue**: the five imports, IRQ 6, the switch/idle service,
   the `wasm_host_irqs`/`devices.vsock` restore and `armory exec` are wired.
+  `armory exec <artifact>` now uses the **Node host's pty/vm.exec** (option 3):
+  the same checkpoint completes the kwtty handshake there, and
+  `armory exec /tmp/chaos-loop/snapshots/000.armory -- 'echo ...; uname -r'`
+  returns the output and exit status (restore 261 ms, 389 ms run). `--boot`
+  stays on the native host. The native kwtty path (below) is still stalled.
   The exec reaches the shell prompt (`ready=true`), starts the kwtty exec
   (`exec_key=Some(SessionKey(1))`) and queues the 44-byte vsock REQUEST
   (`rx=44 needs=true`). The guest never consumes the packet (`rx=44` repeats,

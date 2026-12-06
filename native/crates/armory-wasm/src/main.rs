@@ -217,6 +217,28 @@ fn exec(args: &[String]) -> Result<()> {
 	if command.is_empty() {
 		bail!("exec needs a command after --");
 	}
+	if !boot {
+		// The native kwtty path still stalls on the restored guest's vsock IRQ
+		// scheduling (see STATUS.md). The Node host completes the same
+		// handshake, so exec uses it for artifacts until the native path is
+		// fixed; --boot stays on the native host.
+		let artifact = artifact.clone().context("exec needs an artifact")?;
+		let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+		let cli = repo.join("src/cli.mjs");
+		if cli.exists() {
+			let status = std::process::Command::new("node")
+				.arg(&cli)
+				.arg("fire")
+				.arg(&artifact)
+				.arg("--count")
+				.arg("1")
+				.arg("--")
+				.arg(command.join(" "))
+				.status()
+				.context("running the Node pty host")?;
+			std::process::exit(status.code().unwrap_or(1));
+		}
+	}
 	let session = Session::new(&options)?;
 	let (image, restore_input, vsock) = if boot {
 		(None, Vec::new(), None)

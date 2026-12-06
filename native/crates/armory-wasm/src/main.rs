@@ -468,12 +468,13 @@ fn write_finding(
 		baseline: baseline.cloned(),
 		repro: repro.clone(),
 	};
+	// Findings are chunked against the store only: the base reference in the
+	// core's writer requires the base snapshot's chunk list to match, which a
+	// branch's dirtied memory does not.
 	write_artifact(
 		&path,
 		store,
-		ArtifactWrite::new(&encoded)
-			.with_base(checkpoint_path)
-			.meta("chaos", header.to_value()?),
+		ArtifactWrite::new(&encoded).meta("chaos", header.to_value()?),
 	)?;
 	let base_chunks = snapshot_chunks(checkpoint_path)?.unwrap_or_default();
 	let finding_chunks = snapshot_chunks(&path)?.unwrap_or_default();
@@ -539,7 +540,7 @@ fn run_chaos(
 		image: Some(baseline_image),
 		restoring: true,
 		input: format!("{check_cmd}\necho \"__ARMORY_CHEC\"\"K=$?\"\n"),
-		restore_input: baseline_snapshot.input.clone(),
+		restore_input: Vec::new(),
 		memory_mib: 256,
 		wall_ms: timeout_ms,
 		max_switches: 2_000_000,
@@ -572,7 +573,7 @@ fn run_chaos(
 			image: Some(image.clone()),
 			restoring: true,
 			input: branch_input.clone(),
-			restore_input: restore_input.clone(),
+			restore_input: Vec::new(),
 			memory_mib: 256,
 			wall_ms: timeout_ms,
 			max_switches: 2_000_000,

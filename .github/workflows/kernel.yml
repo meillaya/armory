@@ -80,10 +80,14 @@ jobs:
           cp unkernel/vendor/build/bundle/unkernel.wasm kwtrace.wasm
           sha256sum kwtrace.wasm | tee kwtrace.sha256
 
+      - name: build the chaos fixture
+        run: npm run build:fixture
+
       - name: test with the kernel this release ships
         env:
           ARMORY_KERNEL: ${{ github.workspace }}/kwtrace.wasm
           ARMORY_CLOCK_KERNEL: ${{ github.workspace }}/kwtrace.wasm
+          ARMORY_CHAOS_FIXTURE: ${{ github.workspace }}/test/fixtures/chaosdb
           XDG_CACHE_HOME: ${{ github.workspace }}/.cache
         run: |
           mkdir -p "$XDG_CACHE_HOME"

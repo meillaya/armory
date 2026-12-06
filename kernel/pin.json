@@ -10,13 +10,13 @@
   },
   "kernel": {
     "file": "kernels/kwtrace.wasm",
-    "sha256": "7171d4ad9b43ab51d7ac4b57d1514217fecd86b8221b6b832704f757ba2ec372",
-    "size": 14894300,
+    "sha256": "cc19c18c699a9bf0669ba178208ad0aa05700e038efae4542c9ec83132e17bb3",
+    "size": 13017261,
     "release": "7.3.4+",
     "cpus": [
-      1,
-      2
+      1
     ],
-    "built": "2026-12-01"
+    "fault": true,
+    "built": "2026-12-06"
   }
 }

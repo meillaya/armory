@@ -40,6 +40,7 @@ const REC = {
 const FLAG_ON = 1;
 const FLAG_EXITS = 2;
 const KIND = { 1: "enter", 2: "exit" };
+const FLAG_FAULT = 8;
 const FLAG_TIMESPEC = 4;
 
 const decoder = new TextDecoder();
@@ -138,6 +139,7 @@ export class TraceReader {
 			cpu,
 			kind: KIND[dv.getUint8(at + REC.kind)] ?? "?",
 			flags,
+			faulted: (flags & FLAG_FAULT) !== 0,
 			pid: dv.getUint32(at + REC.pid, true),
 			tgid: dv.getUint32(at + REC.tgid, true),
 			comm: cstr(dv, at + REC.comm, 16),

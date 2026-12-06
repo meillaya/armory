@@ -385,6 +385,83 @@ body.journal.no-trace {
 	color: var(--dim);
 }
 
+/* ── chaos findings ──────────────────────────────────────────────────────── */
+
+.findings {
+	border-top: 1px solid var(--line);
+	background: var(--panel);
+}
+
+.findings-row {
+	display: grid;
+	grid-template-columns: 192px minmax(0, 1fr);
+	min-height: 38px;
+}
+
+.findings-row > .gutter {
+	align-items: flex-start;
+	padding-top: 11px;
+}
+
+.findings-lane {
+	padding: 8px 12px 10px;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.findings-head {
+	display: flex;
+	gap: 8px;
+	align-items: baseline;
+	font: 10.5px/1.4 var(--mono);
+	color: var(--dim);
+	margin-bottom: 2px;
+}
+
+.finding {
+	display: grid;
+	grid-template-columns: 42px minmax(90px, 1.2fr) minmax(120px, 2fr) 58px auto;
+	gap: 8px;
+	align-items: baseline;
+	font: 10.5px/1.5 var(--mono);
+	color: var(--dim);
+	padding: 2px 0;
+	border-top: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+}
+
+.finding .id {
+	color: var(--dimmer);
+}
+
+.finding .call {
+	color: var(--ink);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.finding .fault {
+	color: var(--dim);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.finding.crash .outcome {
+	color: var(--bad);
+}
+
+.finding.corrupt .outcome {
+	color: var(--warn);
+}
+
+.finding button {
+	padding: 2px 7px;
+	font-size: 10px;
+}
+
 .dv {
 	margin-top: 6px;
 	font: 10px/1.65 var(--mono);
@@ -527,7 +604,8 @@ body.journal.no-trace {
 
 	.cp-row,
 	.cp-detail,
-	.replay-row {
+	.replay-row,
+	.findings-row {
 		grid-template-columns: 124px minmax(0, 1fr);
 	}
 

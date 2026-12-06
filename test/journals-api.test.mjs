@@ -86,6 +86,7 @@ test("serve lists journals, their traces and checkpoint snapshots", async () => 
 		const [entry] = listed.journals;
 
 		assert.deepEqual(Object.keys(entry).sort(), [
+			"chaos",
 			"checkpoints",
 			"command",
 			"cpus",

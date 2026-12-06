@@ -16,9 +16,9 @@
 // stretch can hold between two times the host gets to run; `dropped` says what
 // did not fit.
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 
-import { createKernel, decodeSnapshot, encodeSnapshot, fetchDistro } from "unkernel";
+import { createKernel, decodeSnapshot, encodeSnapshot, fetchDistro, nodeFs } from "unkernel";
 
 import { readArtifact, writeArtifact } from "./artifact.mjs";
 import { ChunkStore, sha256 } from "./store.mjs";
@@ -65,7 +65,7 @@ async function distroImage(name) {
  */
 export async function record(
 	dir,
-	{ command, every = 1000, memory = 512, cpus = 1, setup, kernel, distro = "none", store, timeoutMs = 600_000, maxCheckpoints = 64, breaks = [] } = {},
+	{ command, every = 1000, memory = 512, cpus = 1, setup, kernel, distro = "none", store, timeoutMs = 600_000, maxCheckpoints = 64, breaks = [], puts = [] } = {},
 ) {
 	if (!command) throw new Error("record needs a command");
 	const out = resolve(dir);
@@ -75,11 +75,22 @@ export async function record(
 
 	const chunkStore = store ?? new ChunkStore();
 	const image = await distroImage(distro);
+	const putList = puts.map((spec, index) => {
+		const match = /^(.+?):(\/[^:]*)(?::(\d+))?$/.exec(spec);
+		if (!match) throw new Error(`--put HOSTFILE:GUESTPATH[:MODE], not ${JSON.stringify(spec)}`);
+		const host = resolve(match[1]);
+		const mode = match[3] ?? "755";
+		if (!/^[0-7]{3,4}$/.test(mode)) throw new Error(`--put: the mode in ${JSON.stringify(spec)} must be octal, like 755 or 0644`);
+		return { host, guest: match[2], mode, mount: `/run/armory-put/${index}` };
+	});
+	const mounts = {};
+	for (const put of putList) mounts[put.mount] = { fs: nodeFs(dirname(put.host)), readOnly: true };
 	const vm = await createKernel({
 		cpus,
 		memoryMiB: memory,
 		...(kernel ? { kernel: resolve(kernel) } : {}),
 		...(image ? { distro: image } : {}),
+		...(putList.length ? { mounts } : {}),
 	});
 	const release = (await vm.exec("uname", ["-r"])).stdout.trim();
 	const kernelMeta = {
@@ -90,6 +101,28 @@ export async function record(
 	};
 
 	let setupResult = null;
+	const putMeta = [];
+	try {
+		for (const put of putList) {
+			const info = await stat(put.host);
+			if (!info.isFile()) throw new Error(`${put.host} is not a file`);
+			const result = await vm.exec("sh", ["-c", [
+				`mkdir -p '${dirname(put.guest)}'`,
+				`cp '${put.mount}/${basename(put.host)}' '${put.guest}'`,
+				`chmod ${put.mode} '${put.guest}'`,
+			].join(" && ")]);
+			if (result.exitCode !== 0) throw new Error(`copying ${put.host} to ${put.guest}: ${(result.stderr || result.stdout).trim()}`);
+			putMeta.push({ host: put.host, guest: put.guest, mode: put.mode, sha256: sha256(await readFile(put.host)) });
+		}
+	} catch (error) {
+		await vm.stop().catch(() => {});
+		throw error;
+	} finally {
+		for (const put of putList) {
+			const mount = vm.mounts?.get(put.mount);
+			if (mount?.mounted) await mount.unmount().catch(() => {});
+		}
+	}
 	if (setup) {
 		setupResult = await vm.exec("sh", ["-c", setup]);
 		if (setupResult.exitCode !== 0) {
@@ -343,6 +376,7 @@ export async function record(
 		created: new Date().toISOString(),
 		command,
 		setup: setup ?? null,
+		puts: putMeta,
 		kernel: kernelMeta,
 		distro,
 		cpus,

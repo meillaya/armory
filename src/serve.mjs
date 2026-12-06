@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { fetchDistro } from "unkernel";
 
 import { readArtifact, readHeader, readTrace, snapshotChunks, snapshotFacts } from "./artifact.mjs";
+import { readChaosReport } from "./chaos.mjs";
 import { JOURNAL_FILE, readJournal } from "./journal.mjs";
 import { ChunkStore, defaultStore, sha256 } from "./store.mjs";
 
@@ -157,6 +158,34 @@ async function scan(target) {
 		ids.add(id);
 		artifacts.push({ id, file, header });
 	}
+	// Findings are ordinary artifacts inside a journal's chaos/findings
+	// directory. They are not in the top-level list above, so add them here,
+	// one level down, with an id that names the journal.
+	const scanDir = target && (await stat(target)).isDirectory() ? target : target ? null : process.cwd();
+	if (scanDir) {
+		for (const journal of await journalDirs(scanDir)) {
+			let names;
+			try {
+				names = await readdir(join(journal.dir, "chaos", "findings"));
+			} catch {
+				continue;
+			}
+			for (const name of names.sort()) {
+				if (!name.endsWith(".armory")) continue;
+				const file = join(journal.dir, "chaos", "findings", name);
+				let header;
+				try {
+					header = await readHeader(file);
+				} catch {
+					continue;
+				}
+				let id = `${journal.id}-f${safeId(name)}`;
+				for (let n = 2; ids.has(id); n++) id = `${journal.id}-f${safeId(name)}-${n}`;
+				ids.add(id);
+				artifacts.push({ id, file, header });
+			}
+		}
+	}
 	return artifacts;
 }
 
@@ -204,6 +233,26 @@ async function journalDirs(dir) {
  */
 async function journalEntry({ id, dir }) {
 	const { journal } = await readJournal(dir);
+	let chaos = null;
+	try {
+		const { report } = await readChaosReport(dir);
+		chaos = {
+			summary: report.summary,
+			findings: report.branches
+				.filter((branch) => branch.finding)
+				.map((branch) => ({
+					id: branch.id,
+					artifactId: `${id}-f${branch.id}`,
+					artifact: branch.finding.artifact,
+					outcome: branch.outcome,
+					fault: branch.fault,
+					target: branch.target,
+					check: branch.check,
+				})),
+		};
+	} catch {
+		// no chaos report beside this journal
+	}
 	return {
 		id,
 		name: basename(dir),
@@ -232,6 +281,7 @@ async function journalEntry({ id, dir }) {
 			sha256: journal.trace?.sha256 ?? null,
 		},
 		result: journal.result ? { exitCode: journal.result.exitCode ?? null } : null,
+		chaos,
 	};
 }
 
@@ -334,6 +384,7 @@ export async function serve({ target, port = 8080, host = "127.0.0.1", store, ke
 			chunks,
 			facts,
 			issues,
+			chaos: header.chaos ?? null,
 			kernelUrl: kernelSha ? `/kernel/${kernelSha}.wasm` : null,
 			distroUrl: header.distro && header.distro !== "none" ? `/distro/${encodeURIComponent(header.distro)}` : null,
 		};
@@ -428,6 +479,29 @@ export async function serve({ target, port = 8080, host = "127.0.0.1", store, ke
 					return json(res, 200, await journalEntry(found));
 				} catch (error) {
 					return json(res, 500, { error: error?.message ?? String(error) });
+				}
+			}
+
+			const chaosRoute = /^\/api\/journals\/([A-Za-z0-9._-]+)\/chaos$/.exec(path);
+			if (chaosRoute) {
+				const found = (await journalDirs(rootDir)).find((journal) => journal.id === chaosRoute[1]);
+				if (!found) return json(res, 404, { error: `no journal ${chaosRoute[1]}` });
+				try {
+					const { report } = await readChaosReport(found.dir);
+					return json(res, 200, {
+						summary: report.summary,
+						findings: report.branches.filter((branch) => branch.finding).map((branch) => ({
+							id: branch.id,
+							artifactId: `${found.id}-f${branch.id}`,
+							artifact: branch.finding.artifact,
+							outcome: branch.outcome,
+							fault: branch.fault,
+							target: branch.target,
+							check: branch.check,
+						})),
+					});
+				} catch (error) {
+					return json(res, 404, { error: `${found.id} has no chaos report (${error?.message ?? error})` });
 				}
 			}
 

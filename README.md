@@ -13,7 +13,8 @@ It also boots a whole machine the way unkernel does: `armory boot` puts a real
 Alpine or Debian on your terminal, with your host's directories mounted and the
 host's network. armory's own thing is what it does with that machine: record
 what it did, replay and rewind it, run one checkpoint as many machines, and
-enforce what it may do.
+enforce what it may do — or break its I/O on purpose and keep every state that
+crashes.
 
 ## Boot a machine
 
@@ -83,10 +84,11 @@ node src/cli.mjs trace --kernel kernels/kwtrace.wasm -- 'cat /etc/passwd'
 | `demo` | snap + fire + a summary, with timings. |
 | `trace` | Boot the traced kernel, run `CMD`, and print every syscall it made, with the paths it named. `--fail` / `--redirect` make a matching syscall answer an error or open another path. |
 | `serve [ARTIFACT\|DIR]` | Put the rack in a browser tab: a local page that restores machines in Web Workers and caches snapshot chunks in OPFS. `--port`, `--host`, `--store`, `--kernel`. |
-| `record DIR -- CMD` | Run `CMD` on the traced kernel and write a journal: its syscall trace, plus a checkpoint snapshot every `--every` records, one before the command and one after it. `--max-checkpoints` (default 64) bounds how many are kept; `--break SYSCALL[:PATH]` takes one the moment that syscall appears. |
+| `record DIR -- CMD` | Run `CMD` on the traced kernel and write a journal: its syscall trace, plus a checkpoint snapshot every `--every` records, one before the command and one after it. `--max-checkpoints` (default 64) bounds how many are kept; `--break SYSCALL[:PATH]` takes one the moment that syscall appears. `--put HOSTFILE:GUESTPATH[:MODE]` copies a host binary into the machine first (the setup and the command can then use it). |
 | `rewind DIR --at N -- CMD` | Restore the last checkpoint at or before record `N` and run `CMD` in that machine. `--list` prints the checkpoints, `--trace` the replay's syscalls, `--fail`/`--redirect` change a syscall. |
 | `cluster DIR [--at N] [--count N]` | Restore one checkpoint into `N` machines at once and replay the recorded command in each, comparing every trace with the recording. |
 | `replay DIR [--at N]` | Re-run the command the journal recorded from a checkpoint (the start by default) and compare its syscalls with the recorded ones. `--exact-time` serves the wall clock values the recording saw; `--fail`/`--redirect` turn it into a what-if run. |
+| `chaos DIR` / `fuzz DIR` | Turn a recorded run into a deterministic fault matrix: fail, shorten or crash each interesting I/O call, run the command in parallel workers, and write a finding artifact for every crash or failed `--check`. `--plan` shows the branches without running them. |
 
 `--store DIR` (or `$ARMORY_STORE`) picks the chunk store; `--kernel FILE` picks
 the kernel (`kernels/kwtrace.wasm`, or `$ARMORY_KERNEL`, for the tapped one).
@@ -179,6 +181,12 @@ the park flag falls back to watching the trace, where the checkpoint lands
 wherever the host last drained. The page shows the marked checkpoint on the
 timeline.
 
+`--put HOSTFILE:GUESTPATH[:MODE]` copies a host file into the machine before
+the setup runs: armory mounts the file's directory read-only for the copy,
+then unmounts it, so the binary is part of every checkpoint and replay and no
+host mount has to follow the artifact. The journal records the file, its guest
+path and its sha256.
+
 Snapshots are taken while the command runs: the kernel yields to the host every
 20 ms, and the host checkpoints when the interval has passed. The trace rings
 hold 8192 records per CPU; `--every` below that keeps a busy run from dropping
@@ -260,6 +268,78 @@ artifact's machines read the target instead. This is the part an eBPF/OCI
 policy would need a kernel, a verifier and root for; here it is 16 rules the
 host wrote into its own machine.
 
+## Chaos: deterministic fault injection
+
+`snap` answers “what did this machine do?”; `chaos` answers “what if this call
+failed?”. Record a clean run, then let armory find every I/O call, replay the
+command from the journal's checkpoint with one fault installed, and keep the
+states that crash or fail a checker:
+
+```sh
+# put a real binary into the guest (or use one from the distro)
+node src/cli.mjs record run --kernel kernels/kwtrace.wasm --memory 256 \
+  --put ./mydb:/work/bin/mydb --setup 'mkdir -p /work' -- \
+  '/work/bin/mydb write /work'
+
+node src/cli.mjs chaos run --check '/work/bin/mydb check /work' \
+  --path '/work/**' --fault errno,short,crash --max 64 --parallel 8
+
+node src/cli.mjs serve .
+```
+
+`chaos` restores the command-boundary checkpoint, installs one rule in the
+kernel's fault gate, and runs the command. The rule names the syscall, the
+task's `comm`, the path (for the calls that name one), and a `skip` count: the
+planner counted the matching calls the recording made before the target, so
+the fault lands on the same call instance. A branch whose replay does not
+reach the target is reported as `missed`, never counted as a finding.
+
+The fault kinds are:
+
+- `errno` — the call does not run; it returns `ENOENT`, `EACCES`, `EIO`,
+  `ENOSPC`, `ECONNREFUSED`, … (before the call).
+- `short` — the call's own length argument is reduced, so the kernel really
+  copies fewer bytes (a short read/write, not a lying return value).
+- `crash` — a short write followed by `SIGKILL` and a park cycle, so the
+  process dies before it can repair the torn write.
+- `eintr` — an interrupted call.
+- `post-error` — the call runs, then reports an error (`fsync` returns `EIO`
+  after the data was written).
+
+`--check CMD` is what turns a run into a crash-consistency test: armory runs
+it once on the healthy machine, then after every branch. The command line
+records the finding; the report includes the exit, the check output, the
+changed 256 KiB state chunks, and a reproducible `armory fire` command.
+
+```sh
+node src/cli.mjs chaos run --list
+# chaos mydb write /work
+#   created    2026-12-06...
+#   baseline   exit 0 · check ok
+#   branches   64 (3 crash, 2 corrupt, 1 error, 58 survived)
+#   #012  write:/work/a.db  write@before=short:2048+crash  crash  chaos/findings/012.armory
+```
+
+A finding is a normal `.armory` artifact under `chaos/findings/`, so
+`armory fire run/chaos/findings/012.armory -- '/work/bin/mydb check /work'`
+reproduces it from the command line, and `serve` lists it with an
+**open live** button in the journal view. The page restores the finding in a
+Web Worker and runs the checker in the tab.
+
+The kernel half is `struct kw_fault` (`kernel/kwtrace.h`, written by
+`src/fault.mjs`): it is separate from the policy gate, checks the rules on the
+syscall path, and can change one argument, the return value, ask for a park
+cycle, and send the caller `SIGKILL`. `short` changes the length argument
+**before** the call, because changing the return value after a write would not
+tear the write. No ptrace, seccomp, eBPF, FUSE or root is involved.
+
+Limits, stated plainly: v0.8 restores the checkpoint before the command and
+replays to the target; it does not fork mid-run. A `crash` is the process
+dying at a torn write, not the machine losing power — the rootfs is the
+machine's memory, so a true power cut needs a durable disk and a fresh boot
+(the next step). External input (stdin, the network) is not recorded, so a
+branch that needs it can diverge; armory reports that instead of hiding it.
+
 ## In a browser
 
 ```sh
@@ -293,7 +373,7 @@ Cross-origin isolation is on, so SharedArrayBuffers and SMP machines work.
 
 ## Status
 
-v0. Known limits:
+v0.8. Known limits:
 
 - `fire` spreads machines over worker threads; for a command that is instant,
   one inline thread is a little faster than the workers (452 ms vs 328 ms for
@@ -308,12 +388,20 @@ v0. Known limits:
   exactly: 761/761 on a test loop, 743/761 under load, a few timing-related
   calls shifting the order. The clock and process ids are the machine's, not
   the recording's, and external input (stdin, the network) is not recorded yet.
-- the gate denies a syscall or redirects the path it names; it does not rewrite
-  other arguments, and it cannot change a successful result yet (a shorter read,
-  a different timestamp). Rules are exact (syscall number, exact path, a count);
-  there are no path wildcards or prefixes.
+- the policy/break gate denies a syscall or redirects the path it names; rules
+  are exact (syscall number, exact path, a count). The separate chaos fault
+  gate adds `comm` matching, exact/prefix/glob paths, argument changes and
+  return changes; it is used by `chaos`, not by `--fail`/`--policy`.
 - a traced artifact records from after boot: the boot's own syscalls are not in
   it.
+- `chaos` v0.8 replays from the command-boundary checkpoint; it does not fork
+  from a checkpoint in the middle of a running process. A crash is a process
+  `SIGKILL` at a torn write, not a whole-machine power cut; a true power-cut
+  test needs a durable data disk and a fresh boot, and is the next step.
+- `chaos` needs the kernel with the fault gate. Kernel builds are tied to the
+  snapshot fingerprint, so a journal recorded on an older `kwtrace.wasm` must
+  be re-recorded to be explored (old artifacts still restore with their old
+  kernel).
 
 ## License
 

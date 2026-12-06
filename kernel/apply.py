@@ -125,6 +125,24 @@ edit(
     "traps.c exit hook",
 )
 
+# The fault gate's exit half: it must run after the call and before the trace
+# record, so the record sees the value the task will actually see.
+edit(
+    traps,
+    """	if (kw_trace_active())
+		kw_trace_syscall_exit(regs, nr, ran);
+
+	syscall_exit_to_user_mode(regs);""",
+    """	bool faulted = kw_fault_exit(regs, nr);
+
+	if (kw_trace_active())
+		kw_trace_syscall_exit(regs, nr, ran, faulted);
+
+	syscall_exit_to_user_mode(regs);""",
+    "kw_fault_exit(regs, nr)",
+    "traps.c fault exit hook",
+)
+
 # The host's gate, after the tracer/seccomp hooks and around the call.
 edit(
     traps,
@@ -138,6 +156,23 @@ edit(
 		} else {""",
     "kw_trap_syscall",
     "traps.c trap hook",
+)
+
+# The fault gate's enter half: after the policy gate, before the call. A
+# matching enter error skips the call; SET_ARG changes the call's own argument.
+edit(
+    traps,
+    """			if (!kw_trap_syscall(regs, nr)) {
+				regs->user.x[0] = ((syscall_t)sys_call_table[nr])(regs);
+				ran = true;
+			}""",
+    """			if (!kw_trap_syscall(regs, nr) &&
+			    !kw_fault_enter(regs, nr)) {
+				regs->user.x[0] = ((syscall_t)sys_call_table[nr])(regs);
+				ran = true;
+			}""",
+    "kw_fault_enter(regs, nr)",
+    "traps.c fault enter hook",
 )
 
 edit(
@@ -163,6 +198,15 @@ edit(
     "LDFLAGS_vmlinux += --export=_end --export=kw_prof --export=kw_trace --export=kw_clock --export=kw_trap\n",
     "--export=kw_clock",
     "link exports (clock)",
+)
+
+# The fault gate's exported struct (the host writes it; kernel/kwtrace.h).
+edit(
+    tree / "arch/wasm/Makefile",
+    "LDFLAGS_vmlinux += --export=_end --export=kw_prof --export=kw_trace --export=kw_clock --export=kw_trap\n",
+    "LDFLAGS_vmlinux += --export=_end --export=kw_prof --export=kw_trace --export=kw_clock --export=kw_trap --export=kw_fault\n",
+    "--export=kw_fault",
+    "link exports (fault)",
 )
 
 
@@ -238,8 +282,8 @@ edit(
 )
 edit(
     tree / "arch/wasm/Makefile",
-    "LDFLAGS_vmlinux += --export=_end --export=kw_prof --export=kw_trace --export=kw_clock --export=kw_trap\n",
-    "LDFLAGS_vmlinux += --export=_end --export=kw_prof --export=kw_trace --export=kw_clock --export=kw_trap\n"
+    "LDFLAGS_vmlinux += --export=_end --export=kw_prof --export=kw_trace --export=kw_clock --export=kw_trap --export=kw_fault\n",
+    "LDFLAGS_vmlinux += --export=_end --export=kw_prof --export=kw_trace --export=kw_clock --export=kw_trap --export=kw_fault\n"
     "LDFLAGS_vmlinux += --export-if-defined=kw_asyncify_arena --export-if-defined=kw_asyncify_bytes\n",
     "kw_asyncify_arena",
     "asyncify exports",

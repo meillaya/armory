@@ -3,10 +3,11 @@
 import { parseArgs } from "node:util";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 
 import { artifactSize } from "./artifact.mjs";
 import { boot } from "./boot.mjs";
+import { readChaosReport, runChaos } from "./chaos.mjs";
 import { cluster, readJournal, record, replay, rewind } from "./journal.mjs";
 import { derivePolicy, formatRule, parsePolicy, policyRules } from "./policy.mjs";
 import { fire, show, snap } from "./rack.mjs";
@@ -34,12 +35,17 @@ Usage:
               [--input TEXT]
   armory serve [ARTIFACT|DIR] [--port N] [--host HOST] [--store DIR] [--kernel FILE]
   armory record DIR [--every N] [--max-checkpoints N] [--memory MiB] [--cpus N]
-                    [--setup CMD] [--kernel FILE] [--distro NAME] [--store DIR] -- COMMAND
+                    [--setup CMD] [--put HOSTFILE:GUESTPATH[:MODE]]
+                    [--kernel FILE] [--distro NAME] [--store DIR] -- COMMAND
   armory rewind DIR [--list] [--at N] [--trace] [--fail RULE] [--redirect RULE]
                     [--json] [--kernel FILE] -- [COMMAND]
   armory replay DIR [--at N] [--trace] [--fail RULE] [--redirect RULE]
                     [--exact-time] [--no-compare] [--json] [--kernel FILE]
   armory cluster DIR [--at N] [--count N] [--json]
+  armory chaos DIR [--at N] [--max N] [--parallel N] [--fault KIND]
+                   [--path GLOB] [--comm NAME] [--all-io] [--check CMD]
+                   [--chaos-timeout MS] [--plan] [--list] [--json] [--force]
+                   [--kernel FILE]
   armory --help | --version
 
 snap freezes one real Linux kernel into a single .armory file. fire restores
@@ -81,6 +87,13 @@ and with --fail/--redirect it is a what-if run. --exact-time serves the wall
 clock values the recording saw, so a command that reads the clock replays
 exactly.
 
+chaos (alias fuzz) turns a recorded run into a fault matrix: it finds the I/O
+calls, replays each one from the journal's checkpoint with a kw_fault rule,
+and reports crashes, failed checks and missed faults. --check runs a checker
+after each branch; a corrupt result is a finding. A finding is a normal
+.armory artifact under chaos/findings/, so serve can open it in the tab and
+fire can run it from the command line.
+
 --fail RULE makes a syscall answer an error instead of running: RULE is
 SYSCALL[:PATH][=ERRNO], for example openat:/etc/passwd=EACCES, openat=ENOENT
 or *=EIO (ERRNO defaults to EACCES). --redirect RULE sends a path-naming call
@@ -88,6 +101,11 @@ somewhere else instead: SYSCALL:FROM=TO, e.g. openat:/etc/passwd=/etc/group
 (TO is written over the program's own argument, so it must fit). Both need the
 traced kernel; on rewind they are how a replayed run diverges from the
 recorded one.`;
+
+const safeId = (name) =>
+	basename(name)
+		.replace(/[^A-Za-z0-9._-]+/g, "-")
+		.replace(/^[-.]+/, "") || "run";
 
 const kb = (bytes) => `${(bytes / 1024).toFixed(1)} KiB`;
 const mib = (bytes) => `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
@@ -217,6 +235,10 @@ async function cmdShow(values, positionals) {
   if (header.trace) {
     console.log(`  trace     ${header.trace.records} records, ${mib(header.trace.packedBytes)} packed${header.traceDropped ? `, ${header.traceDropped} dropped` : ""}`);
   }
+  if (header.chaos) {
+    console.log(`  chaos     ${header.chaos.outcome} · ${header.chaos.fault?.text ?? "?"}${header.chaos.check?.command ? ` · check ${header.chaos.check.command}` : ""}`);
+  }
+  for (const put of header.puts ?? []) console.log(`  put       ${put.host} -> ${put.guest} (${put.mode ?? "755"})`);
   if (header.setup) console.log(`  setup     ${header.setup}`);
   if (header.note) console.log(`  note      ${header.note}`);
   printPolicy(header.policy);
@@ -369,6 +391,7 @@ async function cmdRecord(values, positionals) {
 		timeoutMs: Number(values.timeout),
 		maxCheckpoints: Number(values["max-checkpoints"]),
 		breaks: values.break ?? [],
+		puts: values.put ?? [],
 	});
 	const journal = result.journal;
 	if (values.json) {
@@ -381,6 +404,7 @@ async function cmdRecord(values, positionals) {
 	console.log(`  syscalls    ${journal.events} records${journal.dropped ? `, ${journal.dropped} DROPPED` : ""}`);
 	if (journal.result) console.log(`  command     exit ${journal.result.exitCode}`);
 	if (journal.error) console.log(`  command     failed: ${journal.error}`);
+	for (const put of journal.puts ?? []) console.log(`  put         ${put.host} -> ${put.guest} (${put.mode}, ${put.sha256.slice(0, 12)})`);
 	console.log(`  checkpoints ${journal.checkpoints.length}`);
 	for (const entry of journal.checkpoints) {
 		const inherited = entry.inherited ? ` (${entry.inherited} chunks inherited)` : "";
@@ -498,6 +522,95 @@ async function cmdReplay(values, positionals) {
 	return result.result?.exitCode ?? 0;
 }
 
+async function cmdChaos(values, positionals) {
+	const [dir] = positionals;
+	if (!dir) throw new Error("chaos needs a journal: armory chaos DIR");
+	if (values.list) {
+		const { report } = await readChaosReport(dir);
+		if (values.json) {
+			console.log(JSON.stringify(report, null, 2));
+			return 0;
+		}
+		console.log(`chaos ${report.journal.command}`);
+		console.log(`  created     ${report.created}`);
+		console.log(`  baseline    exit ${report.baseline.exitCode}${report.baseline.check ? ` · check ${report.baseline.check.exitCode === 0 ? "ok" : `exit ${report.baseline.check.exitCode}`}` : ""}`);
+		console.log(`  branches    ${report.summary.branches} (${report.summary.crash} crash, ${report.summary.corrupt} corrupt, ${report.summary.error} error, ${report.summary.hang} hang, ${report.summary.missed} missed, ${report.summary.survived} survived)`);
+		for (const branch of report.branches.filter((row) => row.finding && !row.duplicateOf)) {
+			console.log(`    #${branch.id}  ${branch.target.name}${branch.target.path ? ":" + branch.target.path : ""}  ${branch.fault.text}  ${branch.outcome}  ${branch.finding.artifact}`);
+		}
+		return 0;
+	}
+	const faults = (values.fault ?? ["all"]).flatMap((value) => String(value).split(",")).map((value) => value.trim()).filter(Boolean);
+	const failOn = (values["fail-on"] ?? "crash,corrupt").split(",").map((value) => value.trim()).filter(Boolean);
+	const result = await runChaos(dir, {
+		at: values.at === undefined ? 0 : Number(values.at),
+		max: values.max === undefined ? 200 : Number(values.max),
+		parallel: values.parallel === undefined ? 0 : Number(values.parallel),
+		faults,
+		paths: values.path ?? [],
+		comm: values.comm ?? null,
+		allIo: !!values["all-io"],
+		check: values.check ?? null,
+		timeoutMs: Number(values["chaos-timeout"] ?? values.timeout),
+		maxReplay: Number(values["max-replay"]),
+		strategy: values.strategy ?? "coverage",
+		keepState: !!values["keep-state"],
+		noDedupe: !!values["no-dedupe"],
+		inlineFindings: !!values["inline-findings"],
+		force: !!values.force,
+		kernel: values.kernel,
+		store: values.store ? new ChunkStore(values.store) : undefined,
+		planOnly: !!values.plan,
+		failOn,
+	});
+	if (values.json) {
+		console.log(JSON.stringify(result.report ?? { plan: result.plan, reason: result.reason }, null, 2));
+	} else if (result.plan) {
+		if (values.plan) {
+			console.log(`chaos ${dir}: ${result.plan.branches.length} branches from ${result.plan.eligible.length} eligible calls`);
+			console.log(`  checkpoint  #${result.plan.checkpoint.index} (${result.plan.checkpoint.events} records) · comm ${result.plan.comm ?? "?"}`);
+		} else {
+			console.log(`chaos ${dir}: ${result.plan.branches.length} branches from ${result.plan.eligible.length} eligible calls · comm ${result.plan.comm ?? "?"} · checkpoint #${result.plan.checkpoint.index}`);
+		}
+		for (const warning of result.plan.warnings ?? []) console.log(`  warning     ${warning}`);
+		if (values.plan) {
+			for (const branch of result.plan.branches) {
+				console.log(`  #${branch.id}  ${branch.target.name}${branch.target.path ? ":" + branch.target.path : branch.target.fdPath ? ":" + branch.target.fdPath : ""}  ${branch.fault.text}  skip ${branch.skip}  replay ${branch.replayEvents}`);
+			}
+			for (const skipped of result.plan.skipped ?? []) console.log(`  skipped     record ${skipped.traceIndex}: ${skipped.reason}`);
+		}
+		if (!result.report) {
+			console.log(`  (plan only; run without --plan to execute)`);
+			return 0;
+		}
+	}
+	if (!result.report) {
+		console.log(result.reason ?? "no branches");
+		return 0;
+	}
+	const report = result.report;
+	console.log(`chaos ${dir} -> ${report.summary.branches} branches in ${(report.summary.wallMs / 1000).toFixed(1)} s on ${report.summary.parallel} workers`);
+	console.log(`  baseline    exit ${report.baseline.exitCode}${report.baseline.check ? ` · check ${report.baseline.check.exitCode === 0 ? "ok" : `exit ${report.baseline.check.exitCode}`}` : ""}`);
+	console.log(`  findings    ${report.summary.crash} crash, ${report.summary.corrupt} corrupt, ${report.summary.error} error, ${report.summary.hang} hang, ${report.summary.survived} survived · ${report.summary.uniqueStates} unique state${report.summary.uniqueStates === 1 ? "" : "s"}`);
+	const findings = report.branches.filter((branch) => branch.finding && !branch.duplicateOf);
+	for (const branch of findings.slice(0, 20)) {
+		const exit = branch.result?.signal ? `signal ${branch.result.signal}` : `exit ${branch.result?.exitCode ?? "?"}`;
+		const check = branch.check ? (branch.check.exitCode === 0 ? "check ok" : "check FAILED") : "";
+		console.log(`  #${branch.id}  ${branch.target.name}${branch.target.path ? ":" + branch.target.path : ""}  ${branch.fault.text}  ${branch.outcome}  ${exit}${check ? " · " + check : ""}  ${branch.finding.artifact}`);
+	}
+	if (findings.length > 20) console.log(`  ... ${findings.length - 20} more findings in ${join(dir, "chaos/report.md")}`);
+	console.log(`  report      ${join(dir, "chaos/report.json")}, ${join(dir, "chaos/report.md")}`);
+	console.log(`  serve       node src/cli.mjs serve ${dir}`);
+	if (findings[0]) {
+		const found = findings[0];
+		const id = `${safeId(dir)}-f${found.id}`;
+		const command = values.check ?? "";
+		console.log(`  open        http://127.0.0.1:8080/?artifact=${encodeURIComponent(id)}&count=1&fire=1&command=${encodeURIComponent(command)}`);
+	}
+	const failed = report.branches.filter((branch) => failOn.includes(branch.outcome));
+	return failed.length ? 1 : 0;
+}
+
 async function cmdRewind(values, positionals) {
 	const [dir, ...rest] = positionals;
 	if (!dir) throw new Error("rewind needs a journal: armory rewind DIR --at N -- COMMAND");
@@ -579,7 +692,8 @@ async function main() {
       mount: { type: "string", multiple: true },
       "no-net": { type: "boolean", default: false },
       data: { type: "string" },
-      setup: { type: "string" },
+  setup: { type: "string" },
+      put: { type: "string", multiple: true },
       cpus: { type: "string", default: "1" },
       note: { type: "string" },
       count: { type: "string", short: "n", default: "4" },
@@ -598,7 +712,6 @@ async function main() {
       "no-compare": { type: "boolean", default: false },
       "exact-time": { type: "boolean", default: false },
       policy: { type: "string" },
-      count: { type: "string" },
       at: { type: "string" },
       list: { type: "boolean", default: false },
       timeout: { type: "string", default: "600000" },
@@ -606,6 +719,21 @@ async function main() {
       host: { type: "string", default: "127.0.0.1" },
       memory: { type: "string", default: "1024" },
       max: { type: "string", default: "200" },
+      fault: { type: "string", multiple: true },
+      path: { type: "string", multiple: true },
+      comm: { type: "string" },
+      "all-io": { type: "boolean", default: false },
+      check: { type: "string" },
+      parallel: { type: "string", default: "0" },
+      "max-replay": { type: "string", default: "50000" },
+      strategy: { type: "string", default: "coverage" },
+      "keep-state": { type: "boolean", default: false },
+      "no-dedupe": { type: "boolean", default: false },
+      "inline-findings": { type: "boolean", default: false },
+      plan: { type: "boolean", default: false },
+      force: { type: "boolean", default: false },
+      "fail-on": { type: "string", default: "crash,corrupt" },
+      "chaos-timeout": { type: "string", default: "60000" },
       json: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
       version: { type: "boolean", default: false },
@@ -613,7 +741,7 @@ async function main() {
   });
 
   if (values.version) {
-    console.log("armory 0.4.0");
+    console.log("armory 0.8.0");
     return 0;
   }
   if (values.help || positionals.length === 0) {
@@ -644,6 +772,9 @@ async function main() {
       return await cmdReplay(values, rest);
     case "cluster":
       return await cmdCluster(values, rest);
+    case "chaos":
+    case "fuzz":
+      return await cmdChaos(values, rest);
     case "policy":
       return await cmdPolicy(values, rest);
     case "demo":

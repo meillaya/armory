@@ -1,6 +1,6 @@
 {
   "name": "armory",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "A rack of ready-to-fire Linux machines: snapshot one kernel, restore many in milliseconds",
   "private": true,
   "type": "module",
@@ -13,7 +13,8 @@
   },
   "scripts": {
     "test": "node --test",
-    "demo": "node src/cli.mjs demo"
+    "demo": "node src/cli.mjs demo",
+    "build:fixture": "node scripts/build-chaos-fixture.mjs"
   },
   "dependencies": {
     "unkernel": "0.3.0-261130-3ef745b"

@@ -96,6 +96,43 @@ It is checked in `do_syscall()` after the tracer and seccomp hooks, so a call
 they skipped is not gated twice. The host writes the rules with `on` clear and
 turns it on last, so a running guest never sees a half-written rule.
 
+## The fault gate
+
+`struct kw_fault` (exported as `kw_fault`, written by `src/fault.mjs`) is the
+chaos half: a second gate for deterministic fault injection, separate from the
+policy gate so a policy, a redirect or a break keeps its exact behavior. A
+rule matches the syscall number, the task's `comm`, and (for the calls that
+name one) an exact, prefix or glob path; `skip` lets the matching calls before
+the fault run, `count` bounds how many it catches.
+
+| Action | When | What it does |
+|---|---|---|
+| `KW_FAULT_ERR` | enter | `x0 = -value`; the call does not run |
+| `KW_FAULT_SET_ARG` | enter | `x[arg_index] = arg_value`; the call runs with the new argument |
+| `KW_FAULT_RET` | exit | `x0 = value` |
+| `KW_FAULT_ZERO` | exit | `x0 = 0` |
+| `KW_FAULT_EINTR` | exit | `x0 = -EINTR` |
+| `KW_FAULT_SHORT_RET` | exit | `x0 = max(0, ret - shrink)` |
+
+`KW_FAULT_SET_ARG` is the short-I/O primitive: reducing `write()`'s length
+argument makes the kernel copy fewer bytes, so a torn write is real. Changing
+the return value after the call would only misreport work that was done.
+`KW_FAULT_F_PARK` asks for a park cycle after the call, and `KW_FAULT_F_KILL`
+sends the caller `SIGKILL`; together they stop a process at the fault before
+it can repair the damage.
+
+An action that has to run on the exit claims a slot in a small global pending
+table at entry (8 slots, `cmpxchg`; a task can migrate between entry and exit
+on SMP, so per-CPU storage would be wrong). The slot is cleared on exit; a
+task killed inside a syscall can leak a slot, so a full table counts
+`dropped` and lets the call run clean rather than corrupting another task.
+Every rule that applies marks the call's exit trace record with
+`KW_TRACE_REC_FAULT`.
+
+The host reads `rule_size`, `rules_off`, `pending_off` and `pending_count` from
+the struct rather than assuming a layout; the rule fields themselves are fixed
+by `KW_FAULT_VERSION`.
+
 ## The clock
 
 `struct kw_clock` (exported as `kw_clock`, written by `src/clock.mjs`) has three
@@ -143,6 +180,11 @@ reads it.
 Each ring starts with `head`, `dropped` and (at +32) the host-owned `tail`;
 records start at +64. A record is 232 bytes: `ts`, `nr`, `ret`, `args[6]`,
 `pid`, `tgid`, `cpu`, `kind`, `flags`, `comm[16]`, `name[128]`.
+
+`struct kw_fault` starts with version 1, `on`, `nr_rules`, `flags`,
+`rule_size` (208), `rules_off`, `pending_off`, `pending_count` (8) and the
+dropped count; the host reads the sizes/offsets and checks the version, so a
+layout change fails loudly instead of writing into the wrong field.
 
 The version is checked on attach (`src/trace.mjs`), so a kernel built with a
 different ABI fails loudly instead of printing garbage.

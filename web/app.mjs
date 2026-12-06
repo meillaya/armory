@@ -252,6 +252,7 @@ function renderArtifacts() {
 				{ class: "card-tags" },
 				node("span", { text: `${info.chunks?.length ?? 0} chunks` }),
 				header.trace ? node("span", { class: "tag trace", text: `${header.trace.records} syscalls` }) : null,
+				header.chaos ? node("span", { class: "tag bad", text: `chaos ${header.chaos.outcome}` }) : null,
 				info.issues?.length ? node("span", { class: "tag bad", text: "incomplete" }) : null,
 			),
 		);
@@ -324,6 +325,7 @@ async function select(id, { silent = false } = {}) {
 			.concat(header.trace ? [node("span", { class: "chip accent", text: "traced" })] : [])
 			.concat(header.distro && header.distro !== "none" ? [node("span", { class: "chip", text: header.distro })] : [])
 			.concat(header.policy?.length ? [node("span", { class: "chip warn", text: `policy ${header.policy.length}` })] : [])
+			.concat(header.chaos ? [node("span", { class: "chip bad", text: `chaos ${header.chaos.outcome}` })] : [])
 			.concat(info.issues?.length ? [node("span", { class: "chip bad", text: "incomplete" })] : []),
 	);
 	state.gated = (header.policy?.length ?? 0) > 0;
@@ -337,6 +339,11 @@ async function select(id, { silent = false } = {}) {
 		["created", header.created ? new Date(header.created).toLocaleString() : "?"],
 	];
 	if (header.setup) facts.push(["setup", header.setup]);
+	if (header.chaos) {
+		facts.push(["chaos", `${header.chaos.outcome}${header.chaos.fault?.text ? ` · ${header.chaos.fault.text}` : ""}`]);
+		if (header.chaos.target) facts.push(["target", `${header.chaos.target.name}${header.chaos.target.path ? `:${header.chaos.target.path}` : ""}`]);
+		if (header.chaos.check?.command) facts.push(["check", header.chaos.check.command]);
+	}
 	if (header.note) facts.push(["note", header.note]);
 	if (header.trace) facts.push(["trace", `${header.trace.records} records${header.traceDropped ? `, ${header.traceDropped} dropped` : ""}`]);
 	const dl = $("detail-facts");
@@ -371,6 +378,8 @@ function exitJournalMode() {
 	document.body.classList.remove("journal", "no-trace");
 	$("replay-pane").hidden = true;
 	$("replay-lane").replaceChildren();
+	$("findings-pane").hidden = true;
+	$("findings-lane").replaceChildren();
 	$("back").hidden = true;
 	$("checkpoint").hidden = true;
 	$("replay").hidden = true;
@@ -595,6 +604,7 @@ async function selectJournal(id, { silent = false } = {}) {
 	$("checkpoint").hidden = false;
 	renderCheckpoints();
 	renderReplay();
+	renderFindings(journal);
 	$("loadbar").hidden = true;
 	resetTimeline();
 	updateRuler(journal);
@@ -610,6 +620,61 @@ async function selectJournal(id, { silent = false } = {}) {
 	} else {
 		$("trace").hidden = true;
 	}
+}
+
+function renderFindings(journal) {
+	const pane = $("findings-pane");
+	const lane = $("findings-lane");
+	lane.replaceChildren();
+	if (!journal.chaos?.findings?.length) {
+		pane.hidden = true;
+		return;
+	}
+	pane.hidden = false;
+	lane.append(
+		node(
+			"div",
+			{ class: "findings-head" },
+			node("b", { text: `${journal.chaos.findings.length} finding${journal.chaos.findings.length === 1 ? "" : "s"}` }),
+			node("span", {
+				class: "dim",
+				text: `${journal.chaos.summary?.crash ?? 0} crash · ${journal.chaos.summary?.corrupt ?? 0} corrupt · ${journal.chaos.summary?.survived ?? 0} survived`,
+			}),
+		),
+	);
+	for (const finding of journal.chaos.findings) {
+		const target = finding.target?.path || finding.target?.fdPath || finding.target?.name || "?";
+		lane.append(
+			node(
+				"div",
+				{ class: `finding ${finding.outcome}` },
+				node("span", { class: "id", text: `#${finding.id}` }),
+				node("span", { class: "call", text: target }),
+				node("span", { class: "fault", text: finding.fault?.text ?? "" }),
+				node("span", { class: "outcome", text: finding.outcome }),
+				node("button", {
+					class: "ghost",
+					text: "open live",
+					onclick: () => void openFinding(finding),
+				}),
+			),
+		);
+	}
+}
+
+async function openFinding(finding) {
+	const journal = state.journal;
+	if (!journal) return;
+	await select(finding.artifactId, { silent: true });
+	if (!state.info || state.info.id !== finding.artifactId) {
+		showBanner(`finding ${finding.id} is not in the artifact list; restart armory serve`);
+		return;
+	}
+	$("command").value = finding.check?.command ?? journal.command ?? "";
+	$("count").value = "1";
+	$("count-out").textContent = "1";
+	updateBudget();
+	void fire();
 }
 
 async function fetchJournalTrace(journal) {

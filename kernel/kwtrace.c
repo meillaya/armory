@@ -15,8 +15,10 @@
 
 #include <linux/kernel.h>
 #include <linux/ktime.h>
+#include <linux/atomic.h>
 #include <linux/pid.h>
 #include <linux/sched.h>
+#include <linux/sched/signal.h>
 #include <linux/smp.h>
 #include <linux/stddef.h>
 #include <linux/string.h>
@@ -28,6 +30,14 @@
 
 struct kw_trap kw_trap = {
 	.version = KW_TRAP_VERSION,
+};
+
+struct kw_fault kw_fault = {
+	.version = KW_FAULT_VERSION,
+	.rule_size = sizeof(struct kw_fault_rule),
+	.rules_off = offsetof(struct kw_fault, rules),
+	.pending_off = offsetof(struct kw_fault, pending),
+	.pending_count = KW_FAULT_PENDING,
 };
 
 struct kw_clock kw_clock = {
@@ -211,8 +221,195 @@ bool kw_trap_syscall(struct pt_regs *regs, long nr)
 	return false;
 }
 
+static bool kw_fault_glob(const char *pattern, const char *path)
+{
+	const char *star = NULL;
+	const char *match = NULL;
+
+	while (*path) {
+		if (*pattern == '?' || *pattern == *path) {
+			pattern++;
+			path++;
+		} else if (*pattern == '*') {
+			star = ++pattern;
+			match = path;
+		} else if (star) {
+			pattern = star;
+			path = ++match;
+		} else {
+			return false;
+		}
+	}
+	while (*pattern == '*')
+		pattern++;
+	return !*pattern;
+}
+
+static bool kw_fault_path_match(const struct kw_fault_rule *rule,
+				const char *path)
+{
+	if (!rule->path[0])
+		return true;
+	if (!path[0])
+		return false;
+	switch (rule->match) {
+	case KW_FAULT_MATCH_PREFIX:
+		return !strncmp(rule->path, path, strlen(rule->path));
+	case KW_FAULT_MATCH_GLOB:
+		return kw_fault_glob(rule->path, path);
+	case KW_FAULT_MATCH_EXACT:
+	default:
+		return !strncmp(rule->path, path, KW_FAULT_PATH);
+	}
+}
+
+/*
+ * Claim a pending slot for an exit action. A task can migrate between the
+ * syscall's entry and exit, so the slot is global and found by pid + nr on the
+ * way out rather than kept per CPU.
+ */
+static bool kw_fault_claim(u32 rule, long nr)
+{
+	unsigned int i;
+	u32 pid = task_pid_nr(current);
+
+	for (i = 0; i < KW_FAULT_PENDING; i++) {
+		if (cmpxchg(&kw_fault.pending[i].pid, 0U, pid) == 0U) {
+			WRITE_ONCE(kw_fault.pending[i].tgid,
+				   task_tgid_nr(current));
+			WRITE_ONCE(kw_fault.pending[i].nr, (u32)nr);
+			WRITE_ONCE(kw_fault.pending[i].rule, rule);
+			return true;
+		}
+	}
+	WRITE_ONCE(kw_fault.dropped, kw_fault.dropped + 1);
+	return false;
+}
+
+/*
+ * The host's fault gate, on the way in. An enter error skips the call; a
+ * SET_ARG rule changes the call's own argument so the kernel really performs
+ * the shorter read/write, rather than reporting a shorter count for work that
+ * was done. Returns true when the call must be skipped.
+ */
+bool kw_fault_enter(struct pt_regs *regs, long nr)
+{
+	char path[KW_FAULT_PATH];
+	bool need_path = false;
+	u32 i, count;
+
+	if (!READ_ONCE(kw_fault.on))
+		return false;
+	count = READ_ONCE(kw_fault.nr_rules);
+	if (count > KW_FAULT_RULES)
+		return false;
+	for (i = 0; i < count; i++) {
+		if (kw_fault.rules[i].path[0]) {
+			need_path = true;
+			break;
+		}
+	}
+	path[0] = 0;
+	if (need_path)
+		kw_trace_name(path, nr, regs);
+
+	for (i = 0; i < count; i++) {
+		struct kw_fault_rule *rule = &kw_fault.rules[i];
+		u32 seen;
+
+		if (rule->nr >= 0 && rule->nr != nr)
+			continue;
+		if (rule->comm[0] &&
+		    strncmp(rule->comm, current->comm, KW_FAULT_COMM))
+			continue;
+		if (!kw_fault_path_match(rule, path))
+			continue;
+		seen = atomic_inc_return((atomic_t *)&rule->seen);
+		if (seen <= READ_ONCE(rule->skip))
+			continue;
+		if (rule->count &&
+		    atomic_read((atomic_t *)&rule->matched) >= rule->count)
+			continue;
+		atomic_inc((atomic_t *)&rule->matched);
+		if (rule->when == KW_FAULT_WHEN_ENTER) {
+			if (rule->action == KW_FAULT_ERR) {
+				regs->user.x[0] = -(long)rule->value;
+				/*
+				 * Claim even without PARK/KILL: the exit hook clears the
+				 * slot and tells the trace the call was faulted.
+				 */
+				kw_fault_claim(i, nr);
+				return true;
+			}
+			if (rule->action == KW_FAULT_SET_ARG &&
+			    rule->arg_index >= 0 && rule->arg_index < 6)
+				regs->user.x[rule->arg_index] = rule->arg_value;
+			kw_fault_claim(i, nr);
+			return false;
+		}
+		/* An exit action needs the pending slot to find it later. */
+		kw_fault_claim(i, nr);
+		return false;
+	}
+	return false;
+}
+
+/*
+ * The host's fault gate, on the way out. Applies the pending rule's return
+ * mutation, then asks for the park cycle and/or the fatal signal that make a
+ * fault a crash point.
+ */
+bool kw_fault_exit(struct pt_regs *regs, long nr)
+{
+	u32 pid = task_pid_nr(current);
+	unsigned int i;
+
+	if (!READ_ONCE(kw_fault.on))
+		return false;
+	for (i = 0; i < KW_FAULT_PENDING; i++) {
+		struct kw_fault_pending *pending = &kw_fault.pending[i];
+		struct kw_fault_rule *rule;
+		long ret;
+
+		if (READ_ONCE(pending->pid) != pid ||
+		    READ_ONCE(pending->nr) != (u32)nr)
+			continue;
+		if (pending->rule >= KW_FAULT_RULES) {
+			WRITE_ONCE(pending->pid, 0);
+			continue;
+		}
+		rule = &kw_fault.rules[pending->rule];
+		ret = (long)regs->user.x[0];
+		switch (rule->action) {
+		case KW_FAULT_RET:
+			regs->user.x[0] = (u64)(long)rule->value;
+			break;
+		case KW_FAULT_ZERO:
+			regs->user.x[0] = 0;
+			break;
+		case KW_FAULT_EINTR:
+			regs->user.x[0] = -EINTR;
+			break;
+		case KW_FAULT_SHORT_RET:
+			if (ret > 0)
+				regs->user.x[0] = ret > (long)rule->shrink ?
+						  ret - (long)rule->shrink : 0;
+			break;
+		default:
+			break;
+		}
+		WRITE_ONCE(pending->pid, 0);
+		if (rule->flags & KW_FAULT_F_PARK)
+			kw_park_request_snapshot();
+		if (rule->flags & KW_FAULT_F_KILL)
+			force_sig(SIGKILL);
+		return true;
+	}
+	return false;
+}
+
 static void kw_trace_record(u8 kind, long nr, const struct pt_regs *regs,
-			    long ret, bool ran)
+			    long ret, bool ran, bool faulted)
 {
 	unsigned int cpu = smp_processor_id();
 	struct kw_trace_ring *r = &kw_trace.rings[cpu];
@@ -232,7 +429,8 @@ static void kw_trace_record(u8 kind, long nr, const struct pt_regs *regs,
 	rec->tgid = task_tgid_nr(current);
 	rec->cpu = cpu;
 	rec->kind = kind;
-	rec->flags = ran ? KW_TRACE_REC_RAN : 0;
+	rec->flags = (ran ? KW_TRACE_REC_RAN : 0) |
+		     (faulted ? KW_TRACE_REC_FAULT : 0);
 	memcpy(rec->comm, current->comm, sizeof(rec->comm));
 	rec->name[0] = 0;
 	if (kind == KW_TRACE_ENTER) {
@@ -268,14 +466,15 @@ void kw_trace_syscall_enter(struct pt_regs *regs, long nr)
 {
 	if (!kw_trace_wanted(nr))
 		return;
-	kw_trace_record(KW_TRACE_ENTER, nr, regs, 0, true);
+	kw_trace_record(KW_TRACE_ENTER, nr, regs, 0, true, false);
 }
 
-void kw_trace_syscall_exit(struct pt_regs *regs, long nr, bool ran)
+void kw_trace_syscall_exit(struct pt_regs *regs, long nr, bool ran, bool faulted)
 {
 	if (!kw_trace_wanted(nr))
 		return;
 	if (!(READ_ONCE(kw_trace.flags) & KW_TRACE_EXITS))
 		return;
-	kw_trace_record(KW_TRACE_EXIT, nr, regs, (long)regs->user.x[0], ran);
+	kw_trace_record(KW_TRACE_EXIT, nr, regs, (long)regs->user.x[0], ran,
+			faulted);
 }

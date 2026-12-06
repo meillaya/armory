@@ -38,6 +38,7 @@
 #define KW_TRACE_REC_RAN	1	/* the syscall ran (not skipped by a tracer or seccomp) */
 #define KW_TRACE_REC_REWRITTEN	2	/* the gate replaced the path this call names */
 #define KW_TRACE_REC_TIMESPEC	4	/* name holds the timespec a clock syscall wrote */
+#define KW_TRACE_REC_FAULT	8	/* the fault gate changed or skipped this call */
 
 struct kw_trace_rec {
 	u64 ts;			/* ktime_get_ns() at the record */
@@ -108,6 +109,92 @@ struct kw_trap {
 };
 
 /*
+ * The host's fault gate: deterministic fault injection for `armory chaos`.
+ *
+ * A rule matches a syscall by number, task name and (for the calls that name
+ * one) path. `skip` lets the matching calls before the fault run, `count` says
+ * how many to fault. A rule can fail the call before it runs, replace one of
+ * its arguments (a true short read/write is a smaller length, so the kernel
+ * really copies less), or change its result on the way out. `KW_FAULT_F_PARK`
+ * asks for a park cycle after the call and `KW_FAULT_F_KILL` sends SIGKILL to
+ * the caller, which is how a torn write becomes a crash before fsync.
+ *
+ * A rule that has to act on the exit claims a pending slot at entry: the task
+ * can migrate between entry and exit on SMP, so the action cannot live in
+ * per-CPU storage. The slots are plain guest memory and are snapshotted with
+ * the machine; the host clears the gate before taking a finding's snapshot.
+ */
+#define KW_FAULT_VERSION	1
+#define KW_FAULT_RULES		16
+#define KW_FAULT_PATH		KW_TRACE_PATH
+#define KW_FAULT_COMM		16
+#define KW_FAULT_PENDING	8
+
+/* kw_fault_rule.when */
+#define KW_FAULT_WHEN_ENTER	0
+#define KW_FAULT_WHEN_EXIT	1
+
+/* kw_fault_rule.action */
+#define KW_FAULT_ERR		1	/* enter: x0 = -value, the call is skipped */
+#define KW_FAULT_SET_ARG	2	/* enter: x[arg_index] = arg_value, then run */
+#define KW_FAULT_RET		3	/* exit: x0 = value */
+#define KW_FAULT_ZERO		4	/* exit: x0 = 0 */
+#define KW_FAULT_EINTR		5	/* exit: x0 = -EINTR */
+#define KW_FAULT_SHORT_RET	6	/* exit: x0 = max(0, ret - shrink) */
+
+/* kw_fault_rule.match */
+#define KW_FAULT_MATCH_EXACT	0
+#define KW_FAULT_MATCH_PREFIX	1
+#define KW_FAULT_MATCH_GLOB	2
+
+/* kw_fault_rule.flags */
+#define KW_FAULT_F_PARK		1u	/* ask for a park cycle after the call */
+#define KW_FAULT_F_KILL		2u	/* force_sig(SIGKILL) after the call */
+
+struct kw_fault_rule {
+	s32 nr;			/* -1: every syscall */
+	u32 skip;		/* matching calls that pass before the first fault */
+	u32 count;		/* calls to fault; 0: every match after skip */
+	u32 when;		/* KW_FAULT_WHEN_* */
+	u32 action;		/* KW_FAULT_* */
+	s32 value;		/* ERR: the positive errno; RET: the exact return */
+	s32 arg_index;		/* SET_ARG: 0..5 */
+	u32 shrink;		/* SHORT_RET: bytes to take off a positive return */
+	u32 match;		/* KW_FAULT_MATCH_* */
+	u32 flags;		/* KW_FAULT_F_* */
+	u32 seen;		/* kernel: matching calls */
+	u32 matched;		/* kernel: calls this rule faulted */
+	u32 overflow;		/* kernel: no pending slot (the call ran clean) */
+	u32 _pad;
+	u64 arg_value;		/* SET_ARG */
+	char comm[KW_FAULT_COMM];	/* "" = any; the task's comm */
+	char path[KW_FAULT_PATH];	/* "" = any; exact, prefix or glob */
+};
+
+struct kw_fault_pending {
+	u32 pid;
+	u32 tgid;
+	u32 nr;
+	u32 rule;
+};
+
+struct kw_fault {
+	u32 version;
+	u32 on;			/* host: 1 = check the rules */
+	u32 nr_rules;
+	u32 flags;
+	u32 rule_size;		/* host: sizeof(struct kw_fault_rule) */
+	u32 rules_off;		/* host: offsetof(struct kw_fault, rules) */
+	u32 pending_off;	/* host: offsetof(struct kw_fault, pending) */
+	u32 pending_count;	/* host: KW_FAULT_PENDING */
+	u32 dropped;		/* kernel: matches with no pending slot */
+	u32 _pad[3];
+	u64 _pad2;
+	struct kw_fault_pending pending[KW_FAULT_PENDING];
+	struct kw_fault_rule rules[KW_FAULT_RULES];
+};
+
+/*
  * The host's clock: when `mode` is set the kernel's monotonic clock reads
  * `mono_ns` instead of the wasi clock, so a replay can drive the guest's time
  * from the recording's trace. The realtime clock keeps its boot offset (it is
@@ -137,6 +224,7 @@ struct pt_regs;
 
 extern struct kw_trace kw_trace;
 extern struct kw_trap kw_trap;
+extern struct kw_fault kw_fault;
 extern struct kw_clock kw_clock;
 
 /*
@@ -146,12 +234,20 @@ extern struct kw_clock kw_clock;
  */
 bool kw_trap_syscall(struct pt_regs *regs, long nr);
 
+/*
+ * The fault gate. Returns true when the call must be skipped (an enter error);
+ * the exit hook applies an exit action and reports whether it did, which the
+ * trace marks with KW_TRACE_REC_FAULT.
+ */
+bool kw_fault_enter(struct pt_regs *regs, long nr);
+bool kw_fault_exit(struct pt_regs *regs, long nr);
+
 static __always_inline bool kw_trace_active(void)
 {
 	return READ_ONCE(kw_trace.flags) & KW_TRACE_ON;
 }
 
 void kw_trace_syscall_enter(struct pt_regs *regs, long nr);
-void kw_trace_syscall_exit(struct pt_regs *regs, long nr, bool ran);
+void kw_trace_syscall_exit(struct pt_regs *regs, long nr, bool ran, bool faulted);
 
 #endif /* _ASM_WASM_KWTRACE_H */

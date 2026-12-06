@@ -476,6 +476,7 @@ pub fn run(mut options: HostOptions) -> Result<()> {
 			println!("host: wall budget reached; stopping the guest");
 			Ok(())
 		}
+		Err(error) if format!("{error:#}").contains("branch finished") => Ok(()),
 		Err(error) if format!("{error:#}").contains("snapshot captured") => {
 			write_native_snapshot(&store)?;
 			Ok(())
@@ -665,7 +666,17 @@ where
 	let (memory, irq, needs, error) = {
 		let state = ctx.host_state_mut();
 		let events = state.kwtty.poll(&mut state.vsock, now);
-		let _ = events;
+		if !events.is_empty() || state.exec_key.is_some() || state.exec_command.is_some() {
+			eprintln!(
+				"svc: ready={} rx={} needs={} events={:?} exec_key={:?} exec_cmd={:?}",
+				state.ready,
+				state.vsock.rx_len(),
+				state.vsock.needs_irq(),
+				events.len(),
+				state.exec_key,
+				state.exec_command
+			);
+		}
 		let memory = state
 			.memory
 			.context("the guest memory is not installed")?;
@@ -913,6 +924,9 @@ fn dispatch(
 		"poll_oneoff" => wasi_poll_oneoff(caller, params, results),
 		"sched_yield" => {
 			service(&mut *caller)?;
+			if caller.data().exit.is_some() {
+				bail!("branch finished");
+			}
 			set_result(results, 0, Val::I32(0))?;
 			Ok(())
 		}
@@ -1338,6 +1352,9 @@ fn wasi_clock_time_get(
 	results: &mut [Val],
 ) -> Result<()> {
 	service(&mut *caller)?;
+	if caller.data().exit.is_some() {
+		bail!("branch finished");
+	}
 	let id = param_i32(params, 0)?;
 	let out = param_i64(params, 1)? as usize;
 	let memory = caller.data().memory.unwrap();
@@ -1387,6 +1404,33 @@ fn wasi_fd_write(
 			std::io::stderr().write_all(&bytes)?;
 		} else {
 			std::io::stdout().write_all(&bytes)?;
+		}
+		{
+			let state = caller.data_mut();
+			state.console.extend_from_slice(&bytes);
+			if state.console.len() > 65536 {
+				let drop = state.console.len() - 65536;
+				state.console.drain(..drop);
+			}
+			if bytes.windows(b"base shell".len()).any(|w| w == b"base shell")
+				|| bytes.windows(b"~ #".len()).any(|w| w == b"~ #")
+			{
+				state.ready = true;
+			}
+			let marker = state.stop_marker.clone();
+			if !marker.is_empty()
+				&& state.console.windows(marker.len()).any(|w| w == marker)
+			{
+				if state.snapshot_path.is_some() && !state.snapshot_armed {
+					let irq = state.irq;
+					state.snapshot_armed = true;
+					if let Some(irq) = irq {
+						write_u32(&memory, &mut *caller, irq as usize, (1 << IRQ_SNAPSHOT) | (1 << 11))?;
+					}
+				} else if state.snapshot_path.is_none() && state.exit.is_none() {
+					state.exit = Some(0);
+				}
+			}
 		}
 		total += len;
 	}

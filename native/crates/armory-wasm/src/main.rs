@@ -239,8 +239,16 @@ fn exec(args: &[String]) -> Result<()> {
 	if let Some(error) = &outcome.exec_error {
 		bail!("exec: {error}");
 	}
+	if let Some(error) = &outcome.error {
+		bail!("exec run: {error}");
+	}
 	let Some(exec) = &outcome.exec else {
-		bail!("exec did not finish (switches {}, exit {:?})", outcome.switches, outcome.exit);
+		bail!(
+			"exec did not finish (switches {}, exit {:?}, console {})",
+			outcome.switches,
+			outcome.exit,
+			String::from_utf8_lossy(&outcome.console)
+		);
 	};
 	std::io::Write::write_all(&mut std::io::stdout(), &exec.stdout)?;
 	std::io::Write::write_all(&mut std::io::stderr(), &exec.stderr)?;

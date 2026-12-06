@@ -122,12 +122,16 @@ impl Session {
 			None => spec.memory_mib.max(1) * 16,
 		};
 		let mut stdin = std::collections::VecDeque::new();
-		if !spec.input.is_empty() {
-			// The base shell's line editor asks the terminal for its cursor
-			// position; answer it, then the command/checker script.
+		// The base shell's line editor asks the terminal for its cursor
+		// position before it prints the prompt. Even an executor-only branch
+		// with no console input must answer that query, or the shell never
+		// becomes ready and the kwtty exec is never started.
+		if !spec.input.is_empty() || spec.exec.is_some() {
 			stdin.extend(b"\x1b[1;1R");
-			stdin.extend(spec.input.bytes());
-			stdin.push_back(b'\n');
+			if !spec.input.is_empty() {
+				stdin.extend(spec.input.bytes());
+				stdin.push_back(b'\n');
+			}
 		}
 		stdin.extend(spec.restore_input.iter().copied());
 		let store_path = armory_core::chunk::default_store_location();
@@ -187,7 +191,7 @@ impl Session {
 				exec_key: None,
 				exec_result: None,
 				exec_error: None,
-				ready: restoring,
+				ready: false,
 			},
 		);
 		{
@@ -314,7 +318,16 @@ impl Session {
 				.map_err(|e| anyhow!("patching the fault gate: {e}"))?;
 		}
 		let result = run_guest(&mut store, start, resume, ret_from_fork, restoring);
-		let error = result.err().map(|e| format!("{e:#}"));
+		let error = result.err().map(|e| format!("{e:#}")).and_then(|text| {
+			if text.contains("branch finished")
+				|| text.contains("host wall budget")
+				|| text.contains("snapshot captured")
+			{
+				None
+			} else {
+				Some(text)
+			}
+		});
 		let state = store.data();
 		let console = state.console.clone();
 		let switches = state.switches;

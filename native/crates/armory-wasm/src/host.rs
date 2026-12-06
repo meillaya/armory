@@ -90,6 +90,7 @@ struct WasiState {
 	stdin: VecDeque<u8>,
 }
 
+#[derive(Clone)]
 struct SnapshotCapture {
 	memory: Vec<u8>,
 	free_bytes: u64,
@@ -127,6 +128,8 @@ struct State {
 	snapshot_armed: bool,
 	snapshot_at_switch: u32,
 	snapshot: Option<SnapshotCapture>,
+	console: Vec<u8>,
+	stop_marker: Vec<u8>,
 }
 
 
@@ -164,6 +167,11 @@ impl Default for HostOptions {
 		}
 	}
 }
+
+#[path = "host_session.rs"]
+pub mod session;
+
+pub use session::{BranchOutcome, BranchSpec, FaultPatch, Session};
 
 pub fn run(mut options: HostOptions) -> Result<()> {
 	let kernel = options.kernel;
@@ -262,6 +270,8 @@ pub fn run(mut options: HostOptions) -> Result<()> {
 			snapshot_armed: false,
 			snapshot_at_switch,
 			snapshot: None,
+			console: Vec::new(),
+			stop_marker: Vec::new(),
 		},
 	);
 	let pages = match &restore {

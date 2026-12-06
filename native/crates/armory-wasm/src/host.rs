@@ -94,10 +94,10 @@ struct WasiState {
 }
 
 #[derive(Clone)]
-struct SnapshotCapture {
-	memory: Vec<u8>,
-	free_bytes: u64,
-	monotonic_ms: f64,
+pub struct SnapshotCapture {
+	pub memory: Vec<u8>,
+	pub free_bytes: u64,
+	pub monotonic_ms: f64,
 }
 
 struct State {

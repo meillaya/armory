@@ -5,18 +5,23 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use armory_core::artifact::read_artifact;
+use armory_core::artifact::{read_artifact, snapshot_chunks, write_artifact, ArtifactWrite};
+use armory_core::chunk::{sha256, ChunkStore};
 use armory_core::journal::Journal;
-use armory_core::planner::{plan_chaos, PlanOptions};
-use armory_core::chunk::ChunkStore;
+use armory_core::planner::{plan_chaos, Plan, PlanOptions};
+use armory_core::report::{
+	check_matches, BaselineCheck, BranchResult, BranchRow, ChaosReport, CheckResult, Finding,
+	FindingHeader, PlanSummary, ReportBaseline, ReportJournal, Summary,
+};
 use armory_core::snapshot::Snapshot;
-use armory_wasm::{run, BranchSpec, HostOptions, Session, SnapshotImage};
+use armory_wasm::{run, BranchSpec, FaultPatch, HostOptions, Session, SnapshotImage};
 
 const HELP: &str = "\
 armory native host (Phase 0)
@@ -298,74 +303,52 @@ fn exec(args: &[String]) -> Result<()> {
 
 fn chaos(args: &[String]) -> Result<()> {
 	let mut dir: Option<String> = None;
-	let mut options = PlanOptions::default();
+	let mut plan_options = PlanOptions::default();
+	let mut host = HostOptions::default();
 	let mut json = false;
+	let mut run = false;
+	let mut check: Option<String> = None;
+	let mut limit: Option<usize> = None;
+	let mut timeout_ms: u64 = 60_000;
+	let mut force = false;
 	let mut faults: Option<Vec<String>> = None;
 	let mut i = 0usize;
 	while i < args.len() {
 		let arg = args[i].as_str();
 		match arg {
-			"--json" => {
-				json = true;
-				i += 1;
-			}
-			"--list" => {
-				i += 1;
-			}
-			"--max" => {
-				options.max = args.get(i + 1).context("--max needs a number")?.parse()?;
-				i += 2;
-			}
-			"--at" => {
-				options.at = Some(args.get(i + 1).context("--at needs a number")?.parse()?);
-				i += 2;
-			}
-			"--strategy" => {
-				options.strategy = args.get(i + 1).cloned().context("--strategy needs a value")?;
-				i += 2;
-			}
-			"--comm" => {
-				options.comm = Some(args.get(i + 1).cloned().context("--comm needs a value")?);
-				i += 2;
-			}
-			"--all-io" => {
-				options.all_io = true;
-				i += 1;
-			}
+			"--json" => { json = true; i += 1; }
+			"--run" => { run = true; i += 1; }
+			"--list" => { i += 1; }
+			"--force" => { force = true; i += 1; }
+			"--all-io" => { plan_options.all_io = true; i += 1; }
+			"--max" => { plan_options.max = args.get(i + 1).context("--max needs a number")?.parse()?; i += 2; }
+			"--limit" => { limit = Some(args.get(i + 1).context("--limit needs a number")?.parse()?); i += 2; }
+			"--at" => { plan_options.at = Some(args.get(i + 1).context("--at needs a number")?.parse()?); i += 2; }
+			"--timeout-ms" => { timeout_ms = args.get(i + 1).context("--timeout-ms needs a number")?.parse()?; i += 2; }
+			"--strategy" => { plan_options.strategy = args.get(i + 1).cloned().context("--strategy needs a value")?; i += 2; }
+			"--comm" => { plan_options.comm = Some(args.get(i + 1).cloned().context("--comm needs a value")?); i += 2; }
+			"--check" => { check = Some(args.get(i + 1).cloned().context("--check needs a command")?); i += 2; }
+			"--kernel" => { host.kernel = args.get(i + 1).cloned().context("--kernel needs a path")?; i += 2; }
+			"--store" => { host.store_path = PathBuf::from(args.get(i + 1).cloned().context("--store needs a directory")?); i += 2; }
 			"--faults" => {
 				let value = args.get(i + 1).context("--faults needs a list")?;
-				let list: Vec<String> = value
-					.split(',')
-					.map(str::trim)
-					.filter(|s| !s.is_empty())
-					.map(str::to_string)
-					.collect();
-				faults = Some(list);
+				faults = Some(value.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect());
 				i += 2;
 			}
-			"--paths" => {
-				options.paths.push(args.get(i + 1).cloned().context("--paths needs a value")?);
-				i += 2;
-			}
+			"--paths" => { plan_options.paths.push(args.get(i + 1).cloned().context("--paths needs a value")?); i += 2; }
 			other if other.starts_with("--") => bail!("unknown chaos option {other}"),
-			other => {
-				dir = Some(other.to_string());
-				i += 1;
-			}
+			other => { dir = Some(other.to_string()); i += 1; }
 		}
 	}
-	if let Some(faults) = &faults {
-		options.faults = Some(faults.clone());
-	}
+	if let Some(faults) = &faults { plan_options.faults = Some(faults.clone()); }
 	let dir = dir.context("chaos needs a journal directory")?;
 	let journal = Journal::read(&dir).with_context(|| format!("reading the journal at {dir}"))?;
-	let events = journal
-		.read_trace(&dir)?
-		.unwrap_or_default();
-	let plan = plan_chaos(&journal, &events, &options)?;
+	let events = journal.read_trace(&dir)?.unwrap_or_default();
+	let plan = plan_chaos(&journal, &events, &plan_options)?;
+	if run {
+		return run_chaos(&dir, &journal, &plan, &host, check.as_deref(), limit, timeout_ms, force);
+	}
 	if json {
-		let branches = serde_json::to_value(&plan.branches)?;
-		let skipped = serde_json::to_value(&plan.skipped)?;
 		let value = serde_json::json!({
 			"format": "armory/chaos/1",
 			"command": journal.command,
@@ -373,38 +356,360 @@ fn chaos(args: &[String]) -> Result<()> {
 			"calls": plan.calls.len(),
 			"eligible": plan.eligible.len(),
 			"faults": plan.faults,
-			"branches": branches,
-			"skipped": skipped,
+			"branches": serde_json::to_value(&plan.branches)?,
+			"skipped": serde_json::to_value(&plan.skipped)?,
 		});
 		println!("{}", serde_json::to_string_pretty(&value)?);
 		return Ok(());
 	}
 	println!(
 		"chaos plan: {} calls, {} eligible, {} branches, {} skipped (checkpoint {})",
-		plan.calls.len(),
-		plan.eligible.len(),
-		plan.branches.len(),
-		plan.skipped.len(),
-		plan.checkpoint.index
+		plan.calls.len(), plan.eligible.len(), plan.branches.len(), plan.skipped.len(), plan.checkpoint.index
 	);
 	println!("faults: {}", plan.faults.join(", "));
-	for warning in &plan.warnings {
-		eprintln!("warning: {warning}");
-	}
+	for warning in &plan.warnings { eprintln!("warning: {warning}"); }
 	for branch in &plan.branches {
 		println!(
 			"  {} {:<10} {:<6} {}({}) [{}] -> {} skip={} replay={} ret={}",
-			branch.id,
-			branch.kind,
-			branch.mode,
-			branch.target.name,
-			branch.target.path,
-			branch.target.comm,
-			branch.fault.text,
-			branch.skip,
-			branch.replay_events,
-			branch.expected_ret,
+			branch.id, branch.kind, branch.mode, branch.target.name, branch.target.path,
+			branch.target.comm, branch.fault.text, branch.skip, branch.replay_events, branch.expected_ret,
 		);
 	}
+	Ok(())
+}
+
+struct ParsedConsole {
+	status: Option<i64>,
+	check_exit: Option<i64>,
+	command_stdout: String,
+	check_stdout: String,
+}
+
+fn marker_with_number(text: &str, marker: &str) -> Option<(usize, i64)> {
+	let mut from = 0;
+	while let Some(rel) = text[from..].find(marker) {
+		let pos = from + rel;
+		let rest = &text[pos + marker.len()..];
+		let end = rest.find('\n').unwrap_or(rest.len());
+		let digits = rest[..end].trim();
+		if let Ok(number) = digits.parse::<i64>() {
+			return Some((pos, number));
+		}
+		from = pos + marker.len();
+	}
+	None
+}
+
+fn parse_console(console: &[u8]) -> ParsedConsole {
+	let text = String::from_utf8_lossy(console);
+	let status = marker_with_number(&text, "__ARMORY_STATUS=");
+	let check = marker_with_number(&text, "__ARMORY_CHECK=");
+	let command_stdout = status
+		.as_ref()
+		.map(|(pos, _)| text[..*pos].trim_end().to_string())
+		.unwrap_or_default();
+	let check_stdout = match (&status, &check) {
+		(Some((status_pos, _)), Some((check_pos, _))) if status_pos < check_pos => {
+			let start = text[*status_pos..].find('\n').map(|n| status_pos + n + 1).unwrap_or(*check_pos);
+			text[start..*check_pos].trim_end().to_string()
+		}
+		_ => String::new(),
+	};
+	ParsedConsole {
+		status: status.map(|(_, number)| number),
+		check_exit: check.map(|(_, number)| number),
+		command_stdout,
+		check_stdout,
+	}
+}
+
+fn write_finding(
+	dir: &str,
+	store: &mut ChunkStore,
+	checkpoint_path: &Path,
+	base: &Snapshot,
+	outcome_name: &str,
+	outcome: &armory_wasm::BranchOutcome,
+	branch: &armory_core::planner::Branch,
+	check_cmd: &str,
+	check_result: &CheckResult,
+	baseline: Option<&BaselineCheck>,
+	command: &str,
+) -> Result<(PathBuf, Finding)> {
+	let capture = outcome.snapshot.as_ref();
+	let mut finding = Snapshot::new(
+		base.fingerprint.clone(),
+		capture.map(|c| c.memory.clone()).unwrap_or_else(|| base.memory.clone()),
+	);
+	finding.cpus = base.cpus;
+	finding.memory64 = base.memory64;
+	finding.console_size = base.console_size;
+	if let Some(capture) = capture {
+		finding.free_bytes = capture.free_bytes;
+		finding.monotonic_ms = capture.monotonic_ms;
+	}
+	finding.set_devices_json(base.devices_json())?;
+	finding.set_ttys_json(base.ttys_json())?;
+	let encoded = finding.encode()?;
+	let findings = std::path::Path::new(dir).join("chaos").join("findings");
+	std::fs::create_dir_all(&findings)?;
+	let path = findings.join(format!("{}.armory", branch.id));
+	let repro = format!("armory fire {} -- '{}'", path.display(), check_cmd);
+	let header = FindingHeader {
+		format: "armory/chaos/1".to_string(),
+		finding: branch.id.clone(),
+		outcome: outcome_name.to_string(),
+		fault: branch.fault.clone(),
+		target: branch.target.clone(),
+		checkpoint: branch.checkpoint.clone(),
+		skip: branch.skip,
+		command: command.to_string(),
+		check: Some(BaselineCheck::new(check_cmd, check_result.clone())),
+		baseline: baseline.cloned(),
+		repro: repro.clone(),
+	};
+	write_artifact(
+		&path,
+		store,
+		ArtifactWrite::new(&encoded)
+			.with_base(checkpoint_path)
+			.meta("chaos", header.to_value()?),
+	)?;
+	let base_chunks = snapshot_chunks(checkpoint_path)?.unwrap_or_default();
+	let finding_chunks = snapshot_chunks(&path)?.unwrap_or_default();
+	let changed = base_chunks
+		.iter()
+		.zip(finding_chunks.iter())
+		.filter(|(a, b)| a != b)
+		.count() as u64;
+	let bytes = std::fs::metadata(&path)?.len();
+	Ok((
+		path,
+		Finding {
+			artifact: format!("chaos/findings/{}", branch.id),
+			sha256: sha256(&encoded),
+			bytes,
+			changed_chunks: changed,
+			repro,
+		},
+	))
+}
+
+fn run_chaos(
+	dir: &str,
+	journal: &Journal,
+	plan: &Plan,
+	host: &HostOptions,
+	check: Option<&str>,
+	limit: Option<usize>,
+	timeout_ms: u64,
+	force: bool,
+) -> Result<()> {
+	let check_cmd = check.context("chaos --run needs --check (the checker command)")?;
+	let report_path = std::path::Path::new(dir).join("chaos").join("report.json");
+	if report_path.exists() && !force {
+		bail!("{} already exists (pass --force)", report_path.display());
+	}
+	let checkpoint = &plan.checkpoint;
+	let checkpoint_path = std::path::Path::new(dir).join(&checkpoint.artifact);
+	let mut store = ChunkStore::new(host.store_path.clone());
+	let artifact = read_artifact(&checkpoint_path, &mut store)
+		.with_context(|| format!("reading checkpoint {}", checkpoint_path.display()))?;
+	let base = Snapshot::decode(&artifact.snapshot)?;
+	let image = SnapshotImage::new(&base.memory)?;
+	let session = Session::new(host)?;
+	let restore_input = base.input.clone();
+	let vsock = {
+		let devices: serde_json::Value = serde_json::from_str(base.devices_json()).unwrap_or_default();
+		devices.get("vsock").and_then(|value| serde_json::from_value(value.clone()).ok())
+	};
+	let stop_marker = b"__ARMORY_CHECK=".to_vec();
+	// The baseline checker runs on the checkpoint *after* the command (the
+	// durable state the recording produced), as the Node host does.
+	let baseline_checkpoint = journal
+		.checkpoints
+		.last()
+		.context("the journal has no checkpoint after the command")?;
+	let baseline_path = std::path::Path::new(dir).join(&baseline_checkpoint.artifact);
+	let baseline_artifact = read_artifact(&baseline_path, &mut store)
+		.with_context(|| format!("reading checkpoint {}", baseline_path.display()))?;
+	let baseline_snapshot = Snapshot::decode(&baseline_artifact.snapshot)?;
+	let baseline_image = SnapshotImage::new(&baseline_snapshot.memory)?;
+	let baseline_out = session.branch(BranchSpec {
+		image: Some(baseline_image),
+		restoring: true,
+		input: format!("{check_cmd}\necho \"__ARMORY_CHEC\"\"K=$?\"\n"),
+		restore_input: baseline_snapshot.input.clone(),
+		memory_mib: 256,
+		wall_ms: timeout_ms,
+		max_switches: 2_000_000,
+		stop_marker: stop_marker.clone(),
+		snapshot: false,
+		fault: None,
+		exec: None,
+		vsock: vsock.clone(),
+	})?;
+	let base_parsed = parse_console(&baseline_out.console);
+	let baseline_check = CheckResult::normalize(base_parsed.check_exit, None, &base_parsed.check_stdout, "");
+	if baseline_check.exit_code != Some(0) {
+		bail!("the baseline check failed (exit {:?})", baseline_check.exit_code);
+	}
+	let baseline = BaselineCheck::new(check_cmd, baseline_check.clone());
+	let branch_input = format!(
+		"{}\necho \"__ARMORY_STAT\"\"US=$?\"\n{check_cmd}\necho \"__ARMORY_CHEC\"\"K=$?\"\n",
+		journal.command
+	);
+	let total = limit.unwrap_or(plan.branches.len()).min(plan.branches.len());
+	println!("chaos run: {} branches from checkpoint {} (limit {})", plan.branches.len(), checkpoint.index, total);
+	let started = Instant::now();
+	let mut rows = Vec::new();
+	for branch in plan.branches.iter().take(total) {
+		let fault = FaultPatch {
+			address: journal.fault_addr.unwrap_or(0) as u32,
+			rules: vec![branch.rule.clone()],
+		};
+		let outcome = session.branch(BranchSpec {
+			image: Some(image.clone()),
+			restoring: true,
+			input: branch_input.clone(),
+			restore_input: restore_input.clone(),
+			memory_mib: 256,
+			wall_ms: timeout_ms,
+			max_switches: 2_000_000,
+			stop_marker: stop_marker.clone(),
+			snapshot: true,
+			fault: Some(fault),
+			exec: None,
+			vsock: vsock.clone(),
+		})?;
+		let parsed = parse_console(&outcome.console);
+		let check_result = CheckResult::normalize(parsed.check_exit, None, &parsed.check_stdout, "");
+		let matched = outcome.fault.as_ref().map(|state| state.matched > 0).unwrap_or(false);
+		let signal = parsed.status.filter(|status| *status >= 128).map(|status| status - 128);
+		let exit_code = parsed.status.filter(|status| *status < 128);
+		let check_ok = check_matches(Some(&baseline), &check_result);
+		let hang = outcome
+			.error
+			.as_deref()
+			.map(|error| error.contains("wall budget"))
+			.unwrap_or(false);
+		let outcome_name = if hang {
+			"hang"
+		} else if !matched {
+			"missed"
+		} else if parsed.check_exit.is_none() {
+			"error"
+		} else if signal.is_some() {
+			"crash"
+		} else if !check_ok {
+			"corrupt"
+		} else if exit_code.unwrap_or(1) != 0 {
+			"error"
+		} else {
+			"survived"
+		};
+		let mut row = BranchRow {
+			branch: branch.clone(),
+			outcome: outcome_name.to_string(),
+			crashed: outcome_name == "crash",
+			powered: branch.kind == "powerloss",
+			crash_parked: false,
+			result: Some(BranchResult {
+				exit_code,
+				signal,
+				stdout: parsed.command_stdout.clone(),
+				stderr: String::new(),
+				ms: Some(outcome.ms),
+			}),
+			check: Some(BaselineCheck::new(check_cmd, check_result.clone())),
+			applied: outcome
+				.fault
+				.as_ref()
+				.map(|state| {
+					serde_json::json!({
+						"seen": state.seen,
+						"matched": state.matched,
+						"overflow": state.overflow,
+					})
+				})
+				.unwrap_or(serde_json::Value::Null),
+			novel_calls: 0,
+			duplicate_of: None,
+			finding: None,
+			error: outcome.error.clone(),
+		};
+		if matches!(outcome_name, "crash" | "corrupt" | "error" | "hang") {
+			let (_, finding) = write_finding(
+				dir,
+				&mut store,
+				&checkpoint_path,
+				&base,
+				outcome_name,
+				&outcome,
+				branch,
+				check_cmd,
+				&check_result,
+				Some(&baseline),
+				&journal.command,
+			)?;
+			row.finding = Some(finding);
+		}
+		println!(
+			"  {} {:<10} {:<8} matched={} check={:?}",
+			branch.id,
+			branch.kind,
+			row.outcome,
+			matched,
+			check_result.exit_code
+		);
+		rows.push(row);
+	}
+	let wall_ms = started.elapsed().as_millis() as u64;
+	let summary = Summary::from_branches(&rows, wall_ms, 1);
+	let mut faults_by_kind: BTreeMap<String, u64> = BTreeMap::new();
+	for branch in &plan.branches {
+		*faults_by_kind.entry(branch.kind.clone()).or_insert(0) += 1;
+	}
+	let created = std::process::Command::new("date")
+		.args(["-u", "+%Y-%m-%dT%H:%M:%S.000Z"])
+		.output()
+		.ok()
+		.and_then(|output| String::from_utf8(output.stdout).ok())
+		.map(|text| text.trim().to_string())
+		.unwrap_or_default();
+	let report = ChaosReport {
+		format: "armory/chaos/1".to_string(),
+		created,
+		journal: ReportJournal {
+			dir: dir.to_string(),
+			command: journal.command.clone(),
+			kernel: journal.kernel.clone(),
+			memory: journal.memory,
+			cpus: journal.cpus,
+			events: journal.events,
+		},
+		baseline: ReportBaseline {
+			checkpoint: checkpoint.index,
+			exit_code: journal.result.as_ref().and_then(|result| result.exit_code),
+			check: Some(baseline),
+		},
+		plan: PlanSummary {
+			calls: plan.calls.len() as u64,
+			eligible: plan.eligible.len() as u64,
+			branches: plan.branches.len() as u64,
+			faults: faults_by_kind,
+			skipped: plan.skipped.clone(),
+		},
+		summary,
+		branches: rows,
+	};
+	report.write(dir)?;
+	println!(
+		"chaos report: {} ({} branches, {} findings, {} ms)",
+		report_path.display(),
+		report.summary.branches,
+		report.summary.findings,
+		report.summary.wall_ms
+	);
 	Ok(())
 }

@@ -1,0 +1,7 @@
+# GitHub's language bar is computed by Linguist over this tree. The native
+# host is first-class source (not vendored test machinery), and the built
+# machine images and the test fixture are data, not a language.
+native/** linguist-vendored=false linguist-generated=false linguist-detectable=true
+*.rs linguist-language=Rust
+test/fixtures/chaosdb linguist-detectable=false
+base.armory linguist-detectable=false

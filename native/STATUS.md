@@ -7,7 +7,7 @@ the approved native Rust/Wasmtime plan, Phase 0.
 
 ### The native host boots the v2 kernel to a shell
 
-`native/crates/armory-wasm` (Wasmtime 51.0.1, Rust 1.100) loads the v2 bundle
+`native/crates/armory-wasm` (Wasmtime 51.0.1, Rust 1.100; the `armory` binary) loads the v2 bundle
 (`kernels/kwtrace.wasm`), transforms it with plain Binaryen `wasm-opt
 --asyncify` (33,048,724 B), parses the bundle's custom sections (initrd
 1,895,616 B, cmdline), provides all 84 imports, and runs the kernel.
@@ -76,6 +76,11 @@ switch is `isNew=1` on a fresh stack):
   runs `echo node-artifact-restored; uname -r` -> `node-artifact-restored`,
   `7.3.4+`. The snapshots are engine-independent once the memory is copied in
   the right order; the earlier "uninitialized element" trap was this bug.
+- **`armory fire`**: `armory fire <artifact.armory> -- 'echo ...; uname -r'`
+  restores the artifact's snapshot (native Asyncify or Node JSPI), runs the
+  command through the guest console, and prints the output. Verified on both
+  artifact kinds (exit 0; `CLI-WORKS`/`7.3.4+`). The console path is the
+  current `fire` transport; vsock/tty pty is the next host surface.
 
 The ABI spec is in `native/docs/abi.md` (84 imports, WASI layouts, Asyncify
 contract, snapshot/park/restore, vsock/kwtty/pty, GPL boundary, verification
@@ -98,23 +103,26 @@ ledger). It confirms the empty-table rule and the `start_unwind` stop snapshot.
 
 ```
 cd native
-cargo test -p armory-core                 # 58 tests, green
-cargo build --release -p armory-wasm      # host binary
+cargo test --workspace                    # 58 core tests, green
+cargo build --release -p armory-wasm      # armory binary
+# restore an artifact and run a command (from the repo root)
+./native/target/release/armory fire native/artifacts/native-shell.armory -- 'echo CLI-WORKS; uname -r'
+
 # boot to shell and run a console command
-./target/release/armory-host-spike \
+./target/release/armory \
   --kernel artifacts/kwtrace-asyncify.wasm \
   --max-switches 1000 --wall-ms 3000 --input 'echo hello; uname -r'
 # native snapshot of the shell (continue-free stop snapshot)
-./target/release/armory-host-spike \
+./target/release/armory \
   --kernel artifacts/kwtrace-asyncify.wasm \
   --snapshot artifacts/native-shell.armory --snapshot-at-switch 250 --wall-ms 6000
 # restore the native snapshot and run a command
-./target/release/armory-host-spike \
+./target/release/armory \
   --kernel artifacts/kwtrace-asyncify.wasm \
   --restore-artifact artifacts/native-shell.armory --wall-ms 3000 \
   --input 'echo native-restore; uname -r'
 # restore an existing Node checkpoint
-./target/release/armory-host-spike \
+./target/release/armory \
   --kernel artifacts/kwtrace-asyncify.wasm \
   --restore-artifact /tmp/chaos-loop/snapshots/000.armory --wall-ms 3000 \
   --input 'echo node-artifact-restored; uname -r'

@@ -312,6 +312,8 @@ fn chaos(args: &[String]) -> Result<()> {
 	let mut limit: Option<usize> = None;
 	let mut timeout_ms: u64 = 60_000;
 	let mut force = false;
+	let mut native_runner = false;
+	let mut parallel: Option<usize> = None;
 	let mut faults: Option<Vec<String>> = None;
 	let mut i = 0usize;
 	while i < args.len() {
@@ -321,6 +323,8 @@ fn chaos(args: &[String]) -> Result<()> {
 			"--run" => { run = true; i += 1; }
 			"--list" => { i += 1; }
 			"--force" => { force = true; i += 1; }
+			"--native" => { native_runner = true; i += 1; }
+			"--parallel" => { parallel = Some(args.get(i + 1).context("--parallel needs a number")?.parse()?); i += 2; }
 			"--all-io" => { plan_options.all_io = true; i += 1; }
 			"--max" => { plan_options.max = args.get(i + 1).context("--max needs a number")?.parse()?; i += 2; }
 			"--limit" => { limit = Some(args.get(i + 1).context("--limit needs a number")?.parse()?); i += 2; }
@@ -347,6 +351,38 @@ fn chaos(args: &[String]) -> Result<()> {
 	let events = journal.read_trace(&dir)?.unwrap_or_default();
 	let plan = plan_chaos(&journal, &events, &plan_options)?;
 	if run {
+		// Option 2: the branch runner uses the Node host's pty/kwtty path,
+		// which completes the restored guest's console/checker work on the
+		// same checkpoints (the native Session branch still has a console
+		// discrepancy on checkpoint 001; see STATUS.md). --native keeps the
+		// in-process runner for that work.
+		if !native_runner {
+			let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+			let cli = repo.join("src/cli.mjs");
+			if cli.exists() {
+				let mut cmd = std::process::Command::new("node");
+				cmd.arg(&cli).arg("chaos").arg(&dir);
+				if let Some(check) = &check { cmd.arg("--check").arg(check); }
+				let max = limit.unwrap_or(plan_options.max);
+				cmd.arg("--max").arg(max.to_string());
+				if let Some(at) = plan_options.at { cmd.arg("--at").arg(at.to_string()); }
+				if let Some(faults) = &faults { cmd.arg("--fault").arg(faults.join(",")); }
+				for path in &plan_options.paths { cmd.arg("--path").arg(path); }
+				if let Some(comm) = &plan_options.comm { cmd.arg("--comm").arg(comm); }
+				if plan_options.all_io { cmd.arg("--all-io"); }
+				cmd.arg("--strategy").arg(&plan_options.strategy);
+				if force { cmd.arg("--force"); }
+				// The Node host must use the journal's kernel (the native
+				// default is the Asyncify transform of the same source).
+				if let Some(path) = &journal.kernel.path { cmd.arg("--kernel").arg(path); }
+				cmd.arg("--store").arg(&host.store_path);
+				cmd.arg("--timeout").arg(timeout_ms.to_string());
+				if let Some(parallel) = parallel { cmd.arg("--parallel").arg(parallel.to_string()); }
+				if json { cmd.arg("--json"); }
+				let status = cmd.status().context("running the Node chaos host")?;
+				std::process::exit(status.code().unwrap_or(1));
+			}
+		}
 		return run_chaos(&dir, &journal, &plan, &host, check.as_deref(), limit, timeout_ms, force);
 	}
 	if json {

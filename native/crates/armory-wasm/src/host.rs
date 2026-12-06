@@ -28,6 +28,8 @@ use armory_core::artifact::{read_artifact, write_artifact, ArtifactWrite};
 use armory_core::chunk::{sha256, ChunkStore};
 use armory_core::journal::KernelMeta;
 use crate::memory::{MmapMemory, SnapshotImage};
+use armory_host_abi::{ExecRequest, ExecResult, KwttyHost, KwttyHost as _KwttyHostAlias, SessionKey, VsockHost};
+use std::ptr;
 use armory_core::snapshot::Snapshot;
 use serde_json::Value;
 use wasmtime::{
@@ -49,6 +51,7 @@ const FILETYPE_CHARACTER_DEVICE: u8 = 2;
 const FILETYPE_DIRECTORY: u8 = 3;
 const FILETYPE_REGULAR_FILE: u8 = 4;
 const IRQ_SNAPSHOT: i32 = 8;
+const IRQ_VSOCK: i32 = 6;
 
 #[derive(Debug, Clone, Copy)]
 enum Root {
@@ -130,6 +133,13 @@ struct State {
 	snapshot: Option<SnapshotCapture>,
 	console: Vec<u8>,
 	stop_marker: Vec<u8>,
+	vsock: VsockHost,
+	kwtty: KwttyHost,
+	exec_command: Option<String>,
+	exec_key: Option<SessionKey>,
+	exec_result: Option<ExecResult>,
+	exec_error: Option<String>,
+	ready: bool,
 }
 
 
@@ -272,6 +282,13 @@ pub fn run(mut options: HostOptions) -> Result<()> {
 			snapshot: None,
 			console: Vec::new(),
 			stop_marker: Vec::new(),
+			vsock: VsockHost::new(),
+			kwtty: KwttyHost::new(),
+			exec_command: None,
+			exec_key: None,
+			exec_result: None,
+			exec_error: None,
+			ready: false,
 		},
 	);
 	let pages = match &restore {
@@ -589,6 +606,120 @@ impl HostCtx for Caller<'_, State> {
 	fn host_state_mut(&mut self) -> &mut State { self.data_mut() }
 }
 
+/// Guest memory as a raw pointer for the vsock/kwtty state machines. The
+/// guest memory is fixed-size and the host is single-threaded; the pointer is
+/// taken from the Store while no other borrow is live.
+struct RawMem {
+	ptr: *mut u8,
+	len: usize,
+}
+
+impl RawMem {
+	fn read_slice(&self, offset: u32, len: usize) -> Option<&[u8]> {
+		let offset = offset as usize;
+		let end = offset.checked_add(len)?;
+		if end > self.len {
+			return None;
+		}
+		Some(unsafe { std::slice::from_raw_parts(self.ptr.add(offset), len) })
+	}
+
+	fn write_slice(&mut self, offset: u32, bytes: &[u8]) -> bool {
+		let offset = offset as usize;
+		let Some(end) = offset.checked_add(bytes.len()) else {
+			return false;
+		};
+		if end > self.len {
+			return false;
+		}
+		unsafe {
+			std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(offset), bytes.len());
+		}
+		true
+	}
+}
+
+impl armory_host_abi::GuestMemory for RawMem {
+	fn read(&self, offset: u32, dst: &mut [u8]) -> bool {
+		let Some(src) = self.read_slice(offset, dst.len()) else {
+			return false;
+		};
+		dst.copy_from_slice(src);
+		true
+	}
+
+	fn write(&mut self, offset: u32, src: &[u8]) -> bool {
+		self.write_slice(offset, src)
+	}
+}
+
+/// Run the host-side devices between guest entries: service vsock/kwtty,
+/// raise IRQ 6 for queued packets, start the queued exec, and collect its
+/// result. Called at every switch and at the guest's idle host imports, so
+/// the sync host's liveness does not depend on the guest busy-looping.
+fn service<C>(ctx: &mut C) -> Result<()>
+where
+	C: AsContextMut<Data = State> + HostCtx,
+{
+	let now = ctx.host_state().wasi.mono.elapsed().as_millis() as u64;
+	let (memory, irq, needs, error) = {
+		let state = ctx.host_state_mut();
+		let events = state.kwtty.poll(&mut state.vsock, now);
+		let _ = events;
+		let memory = state
+			.memory
+			.context("the guest memory is not installed")?;
+		let needs = state.vsock.needs_irq();
+		let irq = state.irq;
+		if state.ready && state.exec_key.is_none() && state.exec_error.is_none() {
+			if let Some(command) = state.exec_command.take() {
+				let request = ExecRequest::new("sh").arg("-c").arg(command);
+				match state.kwtty.exec(&mut state.vsock, &request, now) {
+					Ok(key) => state.exec_key = Some(key),
+					Err(error) => {
+						state.exec_error = Some(format!("{error:?}"));
+						state.exit = Some(1);
+					}
+				}
+			}
+		}
+		if let Some(key) = state.exec_key {
+			if let Some(result) = state.kwtty.take_exec_result(key) {
+				match result {
+					Ok(result) => {
+						let code = result
+							.exit_code
+							.map(i32::from)
+							.unwrap_or_else(|| 128 + i32::from(result.signal.unwrap_or(0)));
+						state.exit = Some(code);
+						state.exec_result = Some(result);
+					}
+					Err(error) => {
+						state.exec_error = Some(format!("{error:?}"));
+						state.exit = Some(1);
+					}
+				}
+				state.exec_key = None;
+			}
+		}
+		let error = state.exec_error.clone();
+		(memory, irq, needs, error)
+	};
+	if needs {
+		if let Some(irq) = irq {
+			let ptr = memory.data_ptr(&*ctx) as *mut u8;
+			let len = memory.data_size(&*ctx);
+			let mut raw = RawMem { ptr, len };
+			let word = (1u32 << IRQ_VSOCK).to_le_bytes();
+			raw.write_slice(irq, &word);
+		}
+	}
+	if let Some(error) = error {
+		bail!("{error}");
+	}
+	Ok(())
+}
+
 fn get_state<C>(store: &mut C) -> Result<i32>
 where
 	C: AsContextMut<Data = State> + HostCtx,
@@ -726,6 +857,52 @@ fn dispatch(
 		"wasm_switch_to" => switch(name, caller, params, results),
 		"wasm_snapshot_point" => wasm_snapshot_point(caller, params, results),
 		"wasm_dump_stacktrace" => Ok(()),
+		"wasm_driver_vsock_init" => {
+			let cid = param_i32(params, 0)? as u32;
+			let rx_max = param_i32(params, 1)? as u32;
+			let result = caller.data_mut().vsock.init(cid, rx_max);
+			set_result(results, 0, Val::I32(result))?;
+			Ok(())
+		}
+		"wasm_driver_vsock_send" => {
+			let header = param_i64(params, 0)? as u32;
+			let data = param_i64(params, 1)? as u32;
+			let len = param_i32(params, 2)? as u32;
+			let memory = caller.data().memory.context("guest memory")?;
+			let ptr = memory.data_ptr(&*caller) as *mut u8;
+			let size = memory.data_size(&*caller);
+			let raw = RawMem { ptr, len: size };
+			let result = caller
+				.data_mut()
+				.vsock
+				.guest_send_from(&raw, header, data, len);
+			set_result(results, 0, Val::I32(result))?;
+			Ok(())
+		}
+		"wasm_driver_vsock_rx_len" => {
+			let result = caller.data().vsock.rx_len();
+			set_result(results, 0, Val::I32(result as i32))?;
+			Ok(())
+		}
+		"wasm_driver_vsock_recv" => {
+			let buf = param_i64(params, 0)? as u32;
+			let max = param_i32(params, 1)? as u32;
+			let memory = caller.data().memory.context("guest memory")?;
+			let ptr = memory.data_ptr(&*caller) as *mut u8;
+			let size = memory.data_size(&*caller);
+			let mut raw = RawMem { ptr, len: size };
+			let dst = if buf == 0 { None } else { Some(buf) };
+			let result = caller.data_mut().vsock.recv_into(&mut raw, dst, max);
+			set_result(results, 0, Val::I32(result))?;
+			Ok(())
+		}
+		"wasm_driver_vsock_keep" => {
+			let guest_port = param_i32(params, 0)? as u32;
+			let host_port = param_i32(params, 1)? as u32;
+			let result = caller.data().vsock.keep(guest_port, host_port);
+			set_result(results, 0, Val::I32(result))?;
+			Ok(())
+		}
 		"args_sizes_get" => wasi_args_sizes_get(caller, params, results),
 		"args_get" => wasi_args_get(caller, params, results),
 		"random_get" => wasi_random_get(caller, params, results),
@@ -735,6 +912,7 @@ fn dispatch(
 		"fd_read" => wasi_fd_read(caller, params, results),
 		"poll_oneoff" => wasi_poll_oneoff(caller, params, results),
 		"sched_yield" => {
+			service(&mut *caller)?;
 			set_result(results, 0, Val::I32(0))?;
 			Ok(())
 		}
@@ -867,6 +1045,7 @@ fn switch(
 	if state != 0 {
 		bail!("wasm_switch_to in asyncify state {state}");
 	}
+	service(&mut *caller)?;
 	{
 		if caller.data().arena == 0 {
 			let mem = caller.data().memory.unwrap();
@@ -997,6 +1176,7 @@ fn run_guest(store: &mut Store<State>, start: Func, resume: Func, ret_from_fork:
 		if state == 1 {
 			call_asyncify(&mut *store, "stop_unwind", None)?;
 		}
+		service(store)?;
 		if store.data().snapshot.is_some() {
 			println!("host: snapshot captured; stopping after stop_unwind");
 			return Ok(());
@@ -1157,6 +1337,7 @@ fn wasi_clock_time_get(
 	params: &[Val],
 	results: &mut [Val],
 ) -> Result<()> {
+	service(&mut *caller)?;
 	let id = param_i32(params, 0)?;
 	let out = param_i64(params, 1)? as usize;
 	let memory = caller.data().memory.unwrap();
@@ -1286,6 +1467,7 @@ fn wasi_poll_oneoff(
 	params: &[Val],
 	results: &mut [Val],
 ) -> Result<()> {
+	service(&mut *caller)?;
 	let inp = param_i32(params, 0)? as usize;
 	let out = param_i32(params, 1)? as usize;
 	let nsubs = param_i32(params, 2)? as u32;

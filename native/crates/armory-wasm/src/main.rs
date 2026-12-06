@@ -11,14 +11,21 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
-use armory_wasm::{run, HostOptions};
+use armory_core::artifact::read_artifact;
+use armory_core::chunk::ChunkStore;
+use armory_core::snapshot::Snapshot;
+use armory_wasm::{run, BranchSpec, HostOptions, Session, SnapshotImage};
 
 const HELP: &str = "\
 armory native host (Phase 0)
 
 usage:
   armory fire <artifact.armory> [--kernel PATH] [--store DIR] -- <command>
+  armory exec <artifact.armory> [--kernel PATH] [--store DIR] -- <command>
   armory [host flags]
+
+exec runs the command through the guest's kwtty service (the native vm.exec:
+pipes, stdout/stderr, exit status); fire uses the console.
 
 host flags:
   --kernel PATH          Asyncify kernel bundle (default native/artifacts/kwtrace-asyncify.wasm)
@@ -39,6 +46,9 @@ fn main() -> Result<()> {
 	let args: Vec<String> = env::args().skip(1).collect();
 	if args.first().map(String::as_str) == Some("fire") {
 		return fire(&args[1..]);
+	}
+	if args.first().map(String::as_str) == Some("exec") {
+		return exec(&args[1..]);
 	}
 	let mut options = HostOptions::default();
 	let mut i = 0usize;
@@ -159,4 +169,80 @@ fn fire(args: &[String]) -> Result<()> {
 	options.input = command.join(" ");
 	println!("fire {artifact}: {}", options.input);
 	run(options)
+}
+
+fn exec(args: &[String]) -> Result<()> {
+	let mut options = HostOptions {
+		wall_ms: 30_000,
+		max_switches: 2_000_000,
+		..HostOptions::default()
+	};
+	let mut artifact: Option<String> = None;
+	let mut command: Vec<String> = Vec::new();
+	let mut after_dash = false;
+	let mut i = 0usize;
+	while i < args.len() {
+		let arg = args[i].as_str();
+		if after_dash {
+			command.push(args[i].clone());
+			i += 1;
+		} else if arg == "--" {
+			after_dash = true;
+			i += 1;
+		} else if arg == "--kernel" {
+			options.kernel = args.get(i + 1).cloned().context("--kernel needs a path")?;
+			i += 2;
+		} else if arg == "--store" {
+			options.store_path = PathBuf::from(args.get(i + 1).cloned().context("--store needs a directory")?);
+			i += 2;
+		} else if arg == "--wall-ms" {
+			options.wall_ms = args.get(i + 1).context("--wall-ms needs a number")?.parse()?;
+			i += 2;
+		} else if artifact.is_none() {
+			artifact = Some(args[i].clone());
+			i += 1;
+		} else {
+			command.push(args[i].clone());
+			i += 1;
+		}
+	}
+	let artifact = artifact.context("exec needs an artifact")?;
+	if command.is_empty() {
+		bail!("exec needs a command after --");
+	}
+	let session = Session::new(&options)?;
+	let mut store = ChunkStore::new(options.store_path.clone());
+	let data = read_artifact(&artifact, &mut store)
+		.with_context(|| format!("reading artifact {artifact}"))?;
+	let snapshot = Snapshot::decode(&data.snapshot)
+		.with_context(|| format!("decoding snapshot {artifact}"))?;
+	let image = SnapshotImage::new(&snapshot.memory)?;
+	let devices: serde_json::Value = serde_json::from_str(snapshot.devices_json())?;
+	let vsock = devices
+		.get("vsock")
+		.and_then(|value| serde_json::from_value(value.clone()).ok());
+	let spec = BranchSpec {
+		image: Some(image),
+		restoring: true,
+		input: String::new(),
+		restore_input: snapshot.input,
+		memory_mib: 256,
+		wall_ms: options.wall_ms,
+		max_switches: options.max_switches,
+		stop_marker: Vec::new(),
+		snapshot: false,
+		fault: None,
+		exec: Some(command.join(" ")),
+		vsock,
+	};
+	let outcome = session.branch(spec)?;
+	if let Some(error) = &outcome.exec_error {
+		bail!("exec: {error}");
+	}
+	let Some(exec) = &outcome.exec else {
+		bail!("exec did not finish (switches {}, exit {:?})", outcome.switches, outcome.exit);
+	};
+	std::io::Write::write_all(&mut std::io::stdout(), &exec.stdout)?;
+	std::io::Write::write_all(&mut std::io::stderr(), &exec.stderr)?;
+	std::process::exit(i32::from(exec.exit_code.unwrap_or(1)));
 }

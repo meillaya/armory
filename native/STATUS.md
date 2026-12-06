@@ -109,9 +109,13 @@ ledger). It confirms the empty-table rule and the `start_unwind` stop snapshot.
 
 ## What remains
 
-- **Host vsock glue**: wire `armory-host-abi` into `armory-wasm` (the five
-  imports, IRQ 6, liveness polling, snapshot/restore of `devices.vsock` and
-  `ttys`), then native `vm.exec`/detachable pty and `record --points`.
+- **Host vsock glue**: the five imports, IRQ 6, the switch/idle service and
+  the `wasm_host_irqs`/`devices.vsock` restore are wired, and `armory exec`
+  runs a command through the guest's kwtty service. First test (Node
+  checkpoint): the restored guest reached switch 2 and its root returned
+  before any exec result (`exec did not finish`). Next debug: the vsock
+  IRQ-6 delivery/liveness and the restored root/table; then the detachable
+  pty (`ttys`) and `record --points`.
 - **Native `armory chaos`**: the branch Session is ready (`Session::branch`:
   CoW image, fault patch, console command/checker, stop marker, finding
   snapshot); the CLI, the report, and the 200-branch fan-out are not wired.

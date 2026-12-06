@@ -17,6 +17,7 @@ use armory_core::journal::KernelMeta;
 use wasmtime::{Config, Engine, Instance, Linker, Memory, MemoryType, Module, Store, ValType};
 
 use super::*;
+use armory_host_abi::{ExecResult, KwttyHost, VsockHost};
 use crate::memory::{MmapMemory, SnapshotImage};
 
 /// A compiled kernel session. Cheap to share across threads: the Engine and
@@ -55,6 +56,11 @@ pub struct BranchSpec {
 	pub snapshot: bool,
 	/// The fault gate patch, if any.
 	pub fault: Option<FaultPatch>,
+	/// A command to run through the guest's kwtty service once the shell is
+	/// ready (the native vm.exec).
+	pub exec: Option<String>,
+	/// The vsock device state from the snapshot's devices.vsock.
+	pub vsock: Option<armory_host_abi::VsockSnapshot>,
 }
 
 /// What a branch produced.
@@ -68,6 +74,8 @@ pub struct BranchOutcome {
 	pub banner: String,
 	pub kernel_meta: KernelMeta,
 	pub fault: Option<FaultRuleState>,
+	pub exec: Option<ExecResult>,
+	pub exec_error: Option<String>,
 	pub ms: u64,
 }
 
@@ -173,6 +181,13 @@ impl Session {
 				snapshot: None,
 				console: Vec::new(),
 				stop_marker: spec.stop_marker.clone(),
+				vsock: VsockHost::new(),
+				kwtty: KwttyHost::new(),
+				exec_command: spec.exec.clone(),
+				exec_key: None,
+				exec_result: None,
+				exec_error: None,
+				ready: restoring,
 			},
 		);
 		{
@@ -282,6 +297,16 @@ impl Session {
 			state.arena = arena;
 			state.arena_bytes = arena_bytes;
 		}
+		if let Some(device) = spec.vsock {
+			store
+				.data_mut()
+				.vsock
+				.restore(&armory_host_abi::VsockRestore {
+					device,
+					keep: Default::default(),
+				})
+				.map_err(|e| anyhow!("restoring the vsock device: {e}"))?;
+		}
 		if let Some(fault) = &spec.fault {
 			let memory = store.data().memory.unwrap();
 			let data = memory.data_mut(&mut store);
@@ -295,6 +320,8 @@ impl Session {
 		let switches = state.switches;
 		let exit = state.exit;
 		let snapshot = state.snapshot.clone();
+		let exec = state.exec_result.clone();
+		let exec_error = state.exec_error.clone();
 		let fault = if let Some(fault) = &spec.fault {
 			let memory = state.memory.unwrap();
 			let data = memory.data(&store);
@@ -313,6 +340,8 @@ impl Session {
 			banner,
 			kernel_meta,
 			fault,
+			exec,
+			exec_error,
 			ms: started.elapsed().as_millis() as u64,
 		})
 	}

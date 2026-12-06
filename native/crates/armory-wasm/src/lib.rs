@@ -7,4 +7,5 @@
 pub mod host;
 pub mod memory;
 
-pub use host::{run, HostOptions};
+pub use host::{run, BranchOutcome, BranchSpec, FaultPatch, HostOptions, Session};
+pub use memory::SnapshotImage;

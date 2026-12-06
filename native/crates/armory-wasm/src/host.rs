@@ -874,6 +874,7 @@ fn dispatch(
 		"wasm_snapshot_point" => wasm_snapshot_point(caller, params, results),
 		"wasm_dump_stacktrace" => Ok(()),
 		"wasm_driver_vsock_init" => {
+			eprintln!("vsock: init call");
 			let cid = param_i32(params, 0)? as u32;
 			let rx_max = param_i32(params, 1)? as u32;
 			let result = caller.data_mut().vsock.init(cid, rx_max);
@@ -881,6 +882,7 @@ fn dispatch(
 			Ok(())
 		}
 		"wasm_driver_vsock_send" => {
+			eprintln!("vsock: send call");
 			let header = param_i64(params, 0)? as u32;
 			let data = param_i64(params, 1)? as u32;
 			let len = param_i32(params, 2)? as u32;
@@ -897,10 +899,12 @@ fn dispatch(
 		}
 		"wasm_driver_vsock_rx_len" => {
 			let result = caller.data().vsock.rx_len();
+			eprintln!("vsock: rx_len -> {result}");
 			set_result(results, 0, Val::I32(result as i32))?;
 			Ok(())
 		}
 		"wasm_driver_vsock_recv" => {
+			eprintln!("vsock: recv call");
 			let buf = param_i64(params, 0)? as u32;
 			let max = param_i32(params, 1)? as u32;
 			let memory = caller.data().memory.context("guest memory")?;

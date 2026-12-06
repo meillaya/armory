@@ -12,6 +12,8 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use armory_core::artifact::read_artifact;
+use armory_core::journal::Journal;
+use armory_core::planner::{plan_chaos, PlanOptions};
 use armory_core::chunk::ChunkStore;
 use armory_core::snapshot::Snapshot;
 use armory_wasm::{run, BranchSpec, HostOptions, Session, SnapshotImage};
@@ -22,6 +24,8 @@ armory native host (Phase 0)
 usage:
   armory fire <artifact.armory> [--kernel PATH] [--store DIR] -- <command>
   armory exec <artifact.armory> [--kernel PATH] [--store DIR] -- <command>
+  armory chaos <journal-dir> [--list|--json] [--max N] [--at N] [--faults k,k]
+               [--paths P]... [--comm NAME] [--all-io] [--strategy S]
   armory [host flags]
 
 exec runs the command through the guest's kwtty service (the native vm.exec:
@@ -49,6 +53,9 @@ fn main() -> Result<()> {
 	}
 	if args.first().map(String::as_str) == Some("exec") {
 		return exec(&args[1..]);
+	}
+	if args.first().map(String::as_str) == Some("chaos") {
+		return chaos(&args[1..]);
 	}
 	let mut options = HostOptions::default();
 	let mut i = 0usize;
@@ -287,4 +294,117 @@ fn exec(args: &[String]) -> Result<()> {
 	std::io::Write::write_all(&mut std::io::stdout(), &exec.stdout)?;
 	std::io::Write::write_all(&mut std::io::stderr(), &exec.stderr)?;
 	std::process::exit(i32::from(exec.exit_code.unwrap_or(1)));
+}
+
+fn chaos(args: &[String]) -> Result<()> {
+	let mut dir: Option<String> = None;
+	let mut options = PlanOptions::default();
+	let mut json = false;
+	let mut faults: Option<Vec<String>> = None;
+	let mut i = 0usize;
+	while i < args.len() {
+		let arg = args[i].as_str();
+		match arg {
+			"--json" => {
+				json = true;
+				i += 1;
+			}
+			"--list" => {
+				i += 1;
+			}
+			"--max" => {
+				options.max = args.get(i + 1).context("--max needs a number")?.parse()?;
+				i += 2;
+			}
+			"--at" => {
+				options.at = Some(args.get(i + 1).context("--at needs a number")?.parse()?);
+				i += 2;
+			}
+			"--strategy" => {
+				options.strategy = args.get(i + 1).cloned().context("--strategy needs a value")?;
+				i += 2;
+			}
+			"--comm" => {
+				options.comm = Some(args.get(i + 1).cloned().context("--comm needs a value")?);
+				i += 2;
+			}
+			"--all-io" => {
+				options.all_io = true;
+				i += 1;
+			}
+			"--faults" => {
+				let value = args.get(i + 1).context("--faults needs a list")?;
+				let list: Vec<String> = value
+					.split(',')
+					.map(str::trim)
+					.filter(|s| !s.is_empty())
+					.map(str::to_string)
+					.collect();
+				faults = Some(list);
+				i += 2;
+			}
+			"--paths" => {
+				options.paths.push(args.get(i + 1).cloned().context("--paths needs a value")?);
+				i += 2;
+			}
+			other if other.starts_with("--") => bail!("unknown chaos option {other}"),
+			other => {
+				dir = Some(other.to_string());
+				i += 1;
+			}
+		}
+	}
+	if let Some(faults) = &faults {
+		options.faults = Some(faults.clone());
+	}
+	let dir = dir.context("chaos needs a journal directory")?;
+	let journal = Journal::read(&dir).with_context(|| format!("reading the journal at {dir}"))?;
+	let events = journal
+		.read_trace(&dir)?
+		.unwrap_or_default();
+	let plan = plan_chaos(&journal, &events, &options)?;
+	if json {
+		let branches = serde_json::to_value(&plan.branches)?;
+		let skipped = serde_json::to_value(&plan.skipped)?;
+		let value = serde_json::json!({
+			"format": "armory/chaos/1",
+			"command": journal.command,
+			"checkpoint": plan.checkpoint.index,
+			"calls": plan.calls.len(),
+			"eligible": plan.eligible.len(),
+			"faults": plan.faults,
+			"branches": branches,
+			"skipped": skipped,
+		});
+		println!("{}", serde_json::to_string_pretty(&value)?);
+		return Ok(());
+	}
+	println!(
+		"chaos plan: {} calls, {} eligible, {} branches, {} skipped (checkpoint {})",
+		plan.calls.len(),
+		plan.eligible.len(),
+		plan.branches.len(),
+		plan.skipped.len(),
+		plan.checkpoint.index
+	);
+	println!("faults: {}", plan.faults.join(", "));
+	for warning in &plan.warnings {
+		eprintln!("warning: {warning}");
+	}
+	for branch in &plan.branches {
+		println!(
+			"  {} {:<10} {:<6} {}({}) [{}] -> {} skip={} replay={} ret={}",
+			branch.id,
+			branch.kind,
+			branch.mode,
+			branch.target.name,
+			branch.target.path,
+			branch.target.comm,
+			branch.fault.text,
+			branch.skip,
+			branch.replay_events,
+			branch.expected_ret,
+		);
+	}
+	Ok(())
 }

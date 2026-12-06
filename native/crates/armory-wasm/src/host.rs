@@ -721,8 +721,13 @@ where
 			let ptr = memory.data_ptr(&*ctx) as *mut u8;
 			let len = memory.data_size(&*ctx);
 			let mut raw = RawMem { ptr, len };
-			let word = (1u32 << IRQ_VSOCK).to_le_bytes();
-			raw.write_slice(irq, &word);
+			// OR the bit, like the JS host's setIrqBits: the guest and other
+			// CPUs set their own bits in the same word.
+			let mut current = [0u8; 4];
+			if raw.read_slice(irq, 4).map(|slice| current.copy_from_slice(slice)).is_some() {
+				let word = (u32::from_le_bytes(current) | (1u32 << IRQ_VSOCK)).to_le_bytes();
+				raw.write_slice(irq, &word);
+			}
 		}
 	}
 	if let Some(error) = error {

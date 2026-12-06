@@ -280,6 +280,7 @@ fn exec(args: &[String]) -> Result<()> {
 		fault: None,
 		exec: Some(command.join(" ")),
 		vsock,
+		cursor: true,
 	};
 	let outcome = session.branch(spec)?;
 	if let Some(error) = &outcome.exec_error {
@@ -520,10 +521,6 @@ fn run_chaos(
 	let image = SnapshotImage::new(&base.memory)?;
 	let session = Session::new(host)?;
 	let restore_input = base.input.clone();
-	let vsock = {
-		let devices: serde_json::Value = serde_json::from_str(base.devices_json()).unwrap_or_default();
-		devices.get("vsock").and_then(|value| serde_json::from_value(value.clone()).ok())
-	};
 	let stop_marker = b"__ARMORY_CHECK=".to_vec();
 	// The baseline checker runs on the checkpoint *after* the command (the
 	// durable state the recording produced), as the Node host does.
@@ -540,7 +537,7 @@ fn run_chaos(
 		image: Some(baseline_image),
 		restoring: true,
 		input: format!("{check_cmd}\necho \"__ARMORY_CHEC\"\"K=$?\"\n"),
-		restore_input: Vec::new(),
+		restore_input: baseline_snapshot.input.clone(),
 		memory_mib: 256,
 		wall_ms: timeout_ms,
 		max_switches: 2_000_000,
@@ -548,7 +545,8 @@ fn run_chaos(
 		snapshot: false,
 		fault: None,
 		exec: None,
-		vsock: vsock.clone(),
+		vsock: None,
+		cursor: false,
 	})?;
 	let base_parsed = parse_console(&baseline_out.console);
 	let baseline_check = CheckResult::normalize(base_parsed.check_exit, None, &base_parsed.check_stdout, "");
@@ -573,7 +571,7 @@ fn run_chaos(
 			image: Some(image.clone()),
 			restoring: true,
 			input: branch_input.clone(),
-			restore_input: Vec::new(),
+			restore_input: baseline_snapshot.input.clone(),
 			memory_mib: 256,
 			wall_ms: timeout_ms,
 			max_switches: 2_000_000,
@@ -581,7 +579,8 @@ fn run_chaos(
 			snapshot: true,
 			fault: Some(fault),
 			exec: None,
-			vsock: vsock.clone(),
+			vsock: None,
+			cursor: false,
 		})?;
 		let parsed = parse_console(&outcome.console);
 		let check_result = CheckResult::normalize(parsed.check_exit, None, &parsed.check_stdout, "");

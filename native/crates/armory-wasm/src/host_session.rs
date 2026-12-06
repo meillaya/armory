@@ -61,6 +61,10 @@ pub struct BranchSpec {
 	pub exec: Option<String>,
 	/// The vsock device state from the snapshot's devices.vsock.
 	pub vsock: Option<armory_host_abi::VsockSnapshot>,
+	/// Queue the base shell's cursor-position reply before the console
+	/// input. The console path needs it to reach the prompt; the raw
+	/// command path (as the Node host's vm.exec) does not.
+	pub cursor: bool,
 }
 
 /// What a branch produced.
@@ -127,7 +131,9 @@ impl Session {
 		// with no console input must answer that query, or the shell never
 		// becomes ready and the kwtty exec is never started.
 		if !spec.input.is_empty() || spec.exec.is_some() {
-			stdin.extend(b"\x1b[1;1R");
+			if spec.cursor {
+				stdin.extend(b"\x1b[1;1R");
+			}
 			if !spec.input.is_empty() {
 				stdin.extend(spec.input.bytes());
 			}

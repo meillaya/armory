@@ -14,8 +14,9 @@
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 
 import { startServer } from "./serve.mjs";
 
@@ -130,6 +131,17 @@ async function waitForPage(cdp, expression, label, { timeoutMs = 180000, interva
 }
 
 async function main() {
+	// The Asyncify kernel and the native checkpoint are built locally
+	// (`native/artifacts/` is gitignored). CI has Chrome but not those
+	// artifacts, so this optional gate skips instead of failing.
+	const here = dirname(fileURLToPath(import.meta.url));
+	const kernel = process.env.ARMORY_KERNEL || join(here, "../../native/artifacts/kwtrace-asyncify.wasm");
+	const artifact =
+		process.env.ARMORY_NATIVE_ARTIFACT || join(here, "../../native/artifacts/native-shell.armory");
+	if (!existsSync(kernel) || !existsSync(artifact)) {
+		process.stdout.write("browser-test: SKIP (native/artifacts is built, not committed)\n");
+		return;
+	}
 	const chrome = findChrome();
 	if (!chrome) {
 		process.stdout.write("browser-test: SKIP (no Chromium found; set CHROME_BIN to run it)\n");

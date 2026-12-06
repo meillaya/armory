@@ -111,13 +111,14 @@ ledger). It confirms the empty-table rule and the `start_unwind` stop snapshot.
 
 - **Host vsock glue**: the five imports, IRQ 6, the switch/idle service,
   the `wasm_host_irqs`/`devices.vsock` restore and `armory exec` are wired.
-  The Node-checkpoint exec now reaches the shell prompt (`ready=true`), starts
-  the kwtty exec (`exec_key=Some(SessionKey(1))`) and queues the 44-byte vsock
-  REQUEST (`rx=44 needs=true`). The guest never consumes the packet
-  (`rx=44` repeats, `events=0`), so the next debug is IRQ-6 delivery into the
-  restored guest's kwvsock (`wasm_host_irqs`/hvc IRQ path, then
-  `wasm_driver_vsock_rx_len`/`recv`). After the handshake: the detachable pty
-  (`ttys`) and `record --points`.
+  The exec reaches the shell prompt (`ready=true`), starts the kwtty exec
+  (`exec_key=Some(SessionKey(1))`) and queues the 44-byte vsock REQUEST
+  (`rx=44 needs=true`). The guest never consumes the packet (`rx=44` repeats,
+  `events=0`). `--boot` shows the same stall, so it is the native IRQ-6
+  delivery into the guest's kwvsock (`wasm_host_irqs`/`do_user_interrupt`
+  path), not restore-specific. The Node fire/exec handshakes on the same
+  checkpoint. After the IRQ fix: the detachable pty (`ttys`) and
+  `record --points`.
 - **Native `armory chaos`**: the branch Session is ready (`Session::branch`:
   CoW image, fault patch, console command/checker, stop marker, finding
   snapshot); the CLI, the report, and the 200-branch fan-out are not wired.

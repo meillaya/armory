@@ -110,6 +110,7 @@ fn fire(args: &[String]) -> Result<()> {
 	};
 	let mut artifact: Option<String> = None;
 	let mut command: Vec<String> = Vec::new();
+	let mut boot = false;
 	let mut after_dash = false;
 	let mut i = 0usize;
 	while i < args.len() {
@@ -133,6 +134,9 @@ fn fire(args: &[String]) -> Result<()> {
 					.context("--store needs a directory")?,
 			);
 			i += 2;
+		} else if arg == "--boot" {
+			boot = true;
+			i += 1;
 		} else if arg == "--wall-ms" {
 			options.wall_ms = args
 				.get(i + 1)
@@ -179,6 +183,7 @@ fn exec(args: &[String]) -> Result<()> {
 	};
 	let mut artifact: Option<String> = None;
 	let mut command: Vec<String> = Vec::new();
+	let mut boot = false;
 	let mut after_dash = false;
 	let mut i = 0usize;
 	while i < args.len() {
@@ -195,6 +200,9 @@ fn exec(args: &[String]) -> Result<()> {
 		} else if arg == "--store" {
 			options.store_path = PathBuf::from(args.get(i + 1).cloned().context("--store needs a directory")?);
 			i += 2;
+		} else if arg == "--boot" {
+			boot = true;
+			i += 1;
 		} else if arg == "--wall-ms" {
 			options.wall_ms = args.get(i + 1).context("--wall-ms needs a number")?.parse()?;
 			i += 2;
@@ -206,26 +214,30 @@ fn exec(args: &[String]) -> Result<()> {
 			i += 1;
 		}
 	}
-	let artifact = artifact.context("exec needs an artifact")?;
 	if command.is_empty() {
 		bail!("exec needs a command after --");
 	}
 	let session = Session::new(&options)?;
-	let mut store = ChunkStore::new(options.store_path.clone());
-	let data = read_artifact(&artifact, &mut store)
-		.with_context(|| format!("reading artifact {artifact}"))?;
-	let snapshot = Snapshot::decode(&data.snapshot)
-		.with_context(|| format!("decoding snapshot {artifact}"))?;
-	let image = SnapshotImage::new(&snapshot.memory)?;
-	let devices: serde_json::Value = serde_json::from_str(snapshot.devices_json())?;
-	let vsock = devices
-		.get("vsock")
-		.and_then(|value| serde_json::from_value(value.clone()).ok());
+	let (image, restore_input, vsock) = if boot {
+		(None, Vec::new(), None)
+	} else {
+		let artifact = artifact.context("exec needs an artifact (or --boot)")?;
+		let mut store = ChunkStore::new(options.store_path.clone());
+		let data = read_artifact(&artifact, &mut store)
+			.with_context(|| format!("reading artifact {artifact}"))?;
+		let snapshot = Snapshot::decode(&data.snapshot)
+			.with_context(|| format!("decoding snapshot {artifact}"))?;
+		let devices: serde_json::Value = serde_json::from_str(snapshot.devices_json())?;
+		let vsock = devices
+			.get("vsock")
+			.and_then(|value| serde_json::from_value(value.clone()).ok());
+		(Some(SnapshotImage::new(&snapshot.memory)?), snapshot.input, vsock)
+	};
 	let spec = BranchSpec {
-		image: Some(image),
-		restoring: true,
+		image,
+		restoring: !boot,
 		input: String::new(),
-		restore_input: snapshot.input,
+		restore_input,
 		memory_mib: 256,
 		wall_ms: options.wall_ms,
 		max_switches: options.max_switches,

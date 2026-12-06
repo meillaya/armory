@@ -130,8 +130,8 @@ impl Session {
 			stdin.extend(b"\x1b[1;1R");
 			if !spec.input.is_empty() {
 				stdin.extend(spec.input.bytes());
-				stdin.push_back(b'\n');
 			}
+			stdin.push_back(b'\n');
 		}
 		stdin.extend(spec.restore_input.iter().copied());
 		let store_path = armory_core::chunk::default_store_location();

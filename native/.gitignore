@@ -1,0 +1,5 @@
+/target/
+/artifacts/
+/.bench/
+/.smolvm-state/
+

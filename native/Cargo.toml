@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+	"crates/armory-core",
+	"crates/armory-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mei/armory"
+
+[workspace.dependencies]
+anyhow = "1"
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+wasmtime = "51"
+

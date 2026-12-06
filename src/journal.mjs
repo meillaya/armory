@@ -81,7 +81,7 @@ function wrapCommand(command) {
  */
 export async function record(
 	dir,
-	{ command, every = 1000, memory = 512, cpus = 1, setup, kernel, distro = "none", store, timeoutMs = 600_000, maxCheckpoints = 64, breaks = [], puts = [], points = false, pointEvery = 16, pointComm = "" } = {},
+	{ command, every = 1000, memory = 512, cpus = 1, setup, kernel, distro = "none", store, timeoutMs = 600_000, maxCheckpoints = 64, breaks = [], puts = [], points = false, pointEvery = 16, pointComm = "", jit = true } = {},
 ) {
 	if (!command) throw new Error("record needs a command");
 	if (points && breaks.length) throw new Error("--points and --break cannot be combined: the park waiter is single");
@@ -107,6 +107,7 @@ export async function record(
 	const vm = await createKernel({
 		cpus,
 		memoryMiB: memory,
+		jit,
 		...(kernel ? { kernel: resolve(kernel) } : {}),
 		...(image ? { distro: image } : {}),
 		...(putList.length ? { mounts } : {}),

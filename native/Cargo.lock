@@ -48,11 +48,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "armory-host-abi"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "armory-wasm"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "armory-core",
+ "libc",
  "serde_json",
  "wasmtime",
 ]

@@ -5,5 +5,6 @@
 //! drive it without spawning a process.
 
 pub mod host;
+pub mod memory;
 
 pub use host::{run, HostOptions};

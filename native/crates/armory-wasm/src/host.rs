@@ -27,11 +27,12 @@ use anyhow::{anyhow, bail, Context, Result};
 use armory_core::artifact::{read_artifact, write_artifact, ArtifactWrite};
 use armory_core::chunk::{sha256, ChunkStore};
 use armory_core::journal::KernelMeta;
+use crate::memory::{MmapMemory, SnapshotImage};
 use armory_core::snapshot::Snapshot;
 use serde_json::Value;
 use wasmtime::{
 	AsContext, AsContextMut, Caller, Config, Engine, Func, Instance, Linker, Memory, MemoryType,
-	Module, Store, Val, ValType,
+	LinearMemory, Module, Store, Val, ValType,
 };
 
 const STRIDE: u32 = 256 * 1024;
@@ -96,7 +97,7 @@ struct SnapshotCapture {
 }
 
 struct State {
-	memory: Memory,
+	memory: Option<Memory>,
 	wasi: WasiState,
 	tasks: HashMap<u64, Task>,
 	current: Option<u64>,
@@ -200,6 +201,7 @@ pub fn run(mut options: HostOptions) -> Result<()> {
 			cpus
 		);
 	}
+	let restoring = restore.is_some();
 	let cmdline = cmdline.unwrap_or_else(|| "console=hvc0 rdinit=/init".to_string());
 	println!(
 		"host: kernel {kernel} ({} bytes), initrd {} bytes, cmdline {:?}",
@@ -210,6 +212,11 @@ pub fn run(mut options: HostOptions) -> Result<()> {
 
 	let mut config = Config::new();
 	config.wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Enable);
+	// Snapshot-backed guest memory: the imported env.memory is a host Memory
+	// created with this creator, and CoW init lets a restore skip the module's
+	// data segments (the snapshot already holds the post-boot data).
+	config.memory_init_cow(true);
+	config.with_host_memory(Arc::new(crate::memory::SnapshotMemoryCreator));
 	let engine = Engine::new(&config)?;
 	let t = Instant::now();
 	let module = Module::from_binary(&engine, &bytes).map_err(|e| anyhow!("compiling the kernel: {e}"))?;
@@ -218,10 +225,7 @@ pub fn run(mut options: HostOptions) -> Result<()> {
 	let mut store = Store::new(
 		&engine,
 		State {
-			memory: Memory::new(
-				&mut Store::new(&engine, ()),
-				MemoryType::new(memory_mib * 16, Some(memory_mib * 16)).map_err(|e| anyhow!("{e}"))?,
-			)?,
+			memory: None,
 			wasi: WasiState {
 				args: make_args(&cmdline),
 				fds: HashMap::new(),
@@ -249,7 +253,7 @@ pub fn run(mut options: HostOptions) -> Result<()> {
 			wall: if wall_ms > 0 { Some(Instant::now()) } else { None },
 			wall_ms,
 			started: Instant::now(),
-			initial_root: if restore.is_some() { Root::Resume } else { Root::Start },
+			initial_root: if restoring { Root::Resume } else { Root::Start },
 			snapshot_path,
 			store_path: store_path.clone(),
 			kernel_meta: None,
@@ -260,17 +264,25 @@ pub fn run(mut options: HostOptions) -> Result<()> {
 			snapshot: None,
 		},
 	);
-	// The state's memory above is a placeholder handle; create the real one in
-	// this store and replace it. The placeholder is never used.
 	let pages = match &restore {
 		Some(memory) => (memory.len() / 65536) as u32,
 		None => memory_mib * 16,
+	};
+	// The restore image is a memfd; each branch maps it MAP_PRIVATE and only
+	// its dirty pages are private. The mapping is installed after
+	// instantiation (the module's data segments are discarded) and before
+	// kw_resume, keeping the guest memory base stable.
+	let restore_image = match &restore {
+		Some(memory) => Some(SnapshotImage::new(memory).with_context(|| "creating the snapshot image")?),
+		None => None,
 	};
 	let memory = Memory::new(
 		&mut store,
 		MemoryType::new(pages, Some(pages)).map_err(|e| anyhow!("{e}"))?,
 	)?;
-	store.data_mut().memory = memory;
+	store.data_mut().memory = Some(memory);
+	// The image is mapped below; the decoded 256 MiB Vec is no longer needed.
+	restore = None;
 	{
 		let wasi = &mut store.data_mut().wasi;
 		wasi.fds.insert(0, Fd::Stdin);
@@ -331,13 +343,20 @@ pub fn run(mut options: HostOptions) -> Result<()> {
 	let instance: Instance = linker
 		.instantiate(&mut store, &module)
 		.map_err(|e| anyhow!("instantiating: {e}"))?;
-	// The snapshot memory must be copied AFTER instantiation: active data
-	// segments are applied to the fresh memory at instantiate, and the JS
-	// restore model copies the snapshot after that (loadSnapshot). Copying
-	// before would let the data segments overwrite the saved kernel state.
-	if let Some(memory_bytes) = &restore {
-		memory.write(&mut store, 0, memory_bytes)?;
-		println!("host: restored {} MiB of guest memory", memory_bytes.len() / (1024 * 1024));
+	// The snapshot image is remapped AFTER instantiation: the module's data
+	// segments are discarded with the anonymous mapping, and kw_resume sees
+	// the saved memory at the same base.
+	if let Some(image) = &restore_image {
+		let memory = store.data().memory.unwrap();
+		let Some(mapped) = memory.linear_memory::<MmapMemory, State>(&mut store) else {
+			bail!("the guest memory is not the snapshot MmapMemory");
+		};
+		mapped.remap(image).with_context(|| "mapping the snapshot image")?;
+		println!(
+			"host: mapped snapshot image {} MiB at {:p}",
+			image.size() / (1024 * 1024),
+			mapped.as_ptr()
+		);
 	}
 	let start = instance.get_func(&mut store, "_start").context("_start")?;
 	let resume = instance.get_func(&mut store, "kw_resume").context("kw_resume")?;
@@ -362,7 +381,7 @@ pub fn run(mut options: HostOptions) -> Result<()> {
 		.unwrap_or(0);
 	let mut banner = String::new();
 	if banner_ptr != 0 {
-		let bytes = read_mem(&store.data().memory, &store, banner_ptr as usize, 256).unwrap_or_default();
+		let bytes = read_mem(&store.data().memory.unwrap(), &store, banner_ptr as usize, 256).unwrap_or_default();
 		banner = bytes.iter().take_while(|b| **b != 0).map(|b| *b as char).collect();
 		println!("host: linux_banner {banner:?}");
 	}
@@ -399,12 +418,12 @@ pub fn run(mut options: HostOptions) -> Result<()> {
 		state.kernel_meta = Some(kernel_meta);
 		state.irq = irq;
 	}
-	if restore.is_some() {
+	if restoring {
 		// Restore starts with an empty task table (ABI spec §4.3/§6.4):
 		// the kernel marks every parked task TIF_NEVER_RUN, so the first
 		// switch of each task is isNew=1 on a fresh stack. The arena base is
 		// read from the snapshot's own variables.
-		let memory = store.data().memory;
+		let memory = store.data().memory.unwrap();
 		let arena = read_u32(&memory, &store, arena_sym as usize)?;
 		let arena_bytes = read_u32(&memory, &store, bytes_sym as usize)?;
 		let state = store.data_mut();
@@ -417,7 +436,7 @@ pub fn run(mut options: HostOptions) -> Result<()> {
 	}
 
 	let t = Instant::now();
-	let result = run_guest(&mut store, start, resume, ret_from_fork, restore.is_some());
+	let result = run_guest(&mut store, start, resume, ret_from_fork, restoring);
 	println!("host: run finished in {:?} ({:?})", t.elapsed(), result);
 	match result {
 		Ok(()) => {
@@ -682,7 +701,7 @@ fn dispatch(
 		&& caller.data().snapshot_at_switch > 0
 		&& caller.data().switches >= caller.data().snapshot_at_switch
 	{
-		let memory = caller.data().memory;
+		let memory = caller.data().memory.unwrap();
 		if let Some(irq) = caller.data().irq {
 			// Bit 8: snapshot; bit 11: drop clean caches before the park.
 			write_u32(&memory, &mut *caller, irq as usize, (1 << IRQ_SNAPSHOT) | (1 << 11))?;
@@ -769,7 +788,7 @@ fn wasm_snapshot_point(
 	// TIF_NEVER_RUN, so a restore starts with an empty host table and each
 	// first switch is isNew=1 on a fresh stack. Persisting a map here would
 	// rewind stacks that no longer exist (ABI spec §4.3).
-	let memory = caller.data().memory;
+	let memory = caller.data().memory.unwrap();
 	let mut mem = memory.data(&*caller).to_vec();
 	let bits = free_bits as usize;
 	let map_len = if bits > 0 { bits.div_ceil(8) } else { 0 };
@@ -840,7 +859,7 @@ fn switch(
 	}
 	{
 		if caller.data().arena == 0 {
-			let mem = caller.data().memory;
+			let mem = caller.data().memory.unwrap();
 			let arena_sym = caller.data().arena_sym;
 			let bytes_sym = caller.data().bytes_sym;
 			let arena = read_u32(&mem, &*caller, arena_sym as usize)?;
@@ -905,7 +924,7 @@ fn ensure_task(st: &mut State, ptr: u64, root: Root) -> Result<()> {
 }
 
 fn reset_slice(caller: &mut Caller<'_, State>, slice: u32) -> Result<()> {
-	let memory = caller.data().memory;
+	let memory = caller.data().memory.unwrap();
 	// Header [cursor, end]; saved words from +8 to +STRIDE.
 	let cursor = slice + 8;
 	let end = slice + STRIDE;
@@ -916,8 +935,8 @@ fn reset_slice(caller: &mut Caller<'_, State>, slice: u32) -> Result<()> {
 }
 
 fn saved_bytes(caller: &Caller<'_, State>, slice: u32) -> Result<u32> {
-	let cursor = read_u32(&caller.data().memory, caller, slice as usize)?;
-	let base = read_u32(&caller.data().memory, caller, slice as usize + 4)?;
+	let cursor = read_u32(&caller.data().memory.unwrap(), caller, slice as usize)?;
+	let base = read_u32(&caller.data().memory.unwrap(), caller, slice as usize + 4)?;
 	if cursor < base {
 		bail!("asyncify cursor {cursor:#x} < end {base:#x}");
 	}
@@ -925,7 +944,7 @@ fn saved_bytes(caller: &Caller<'_, State>, slice: u32) -> Result<u32> {
 }
 
 fn check_guard(caller: &Caller<'_, State>, slice: u32) -> Result<()> {
-	let guard = read_u32(&caller.data().memory, caller, (slice + STRIDE) as usize)?;
+	let guard = read_u32(&caller.data().memory.unwrap(), caller, (slice + STRIDE) as usize)?;
 	if guard != GUARD_WORD {
 		bail!("asyncify slice {slice:#x} guard was {guard:#x}; stack overflow");
 	}
@@ -1049,13 +1068,13 @@ fn run_guest(store: &mut Store<State>, start: Func, resume: Func, ret_from_fork:
 }
 
 fn saved_bytes_store(store: &Store<State>, slice: u32) -> Result<u32> {
-	let memory = store.data().memory;
+	let memory = store.data().memory.unwrap();
 	let cursor = read_u32(&memory, store, slice as usize)?;
 	Ok(cursor.saturating_sub(slice + 8))
 }
 
 fn check_guard_store(store: &Store<State>, slice: u32) -> Result<()> {
-	let memory = store.data().memory;
+	let memory = store.data().memory.unwrap();
 	let guard = read_u32(&memory, store, (slice + STRIDE) as usize)?;
 	if guard != GUARD_WORD {
 		bail!("asyncify slice {slice:#x} guard was {guard:#x}; stack overflow");
@@ -1073,7 +1092,7 @@ fn wasi_args_sizes_get(
 ) -> Result<()> {
 	let argc = param_i32(params, 0)? as usize;
 	let size = param_i32(params, 1)? as usize;
-	let memory = caller.data().memory;
+	let memory = caller.data().memory.unwrap();
 	let total: usize = caller.data().wasi.args.iter().map(|a| a.len()).sum();
 	let count = caller.data().wasi.args.len() as u32;
 	write_u32(&memory, &mut *caller, argc, count)?;
@@ -1089,7 +1108,7 @@ fn wasi_args_get(
 ) -> Result<()> {
 	let mut argv = param_i32(params, 0)? as usize;
 	let mut buf = param_i32(params, 1)? as usize;
-	let memory = caller.data().memory;
+	let memory = caller.data().memory.unwrap();
 	let args = caller.data().wasi.args.clone();
 	for arg in &args {
 		write_u32(&memory, &mut *caller, argv, buf as u32)?;
@@ -1108,7 +1127,7 @@ fn wasi_random_get(
 ) -> Result<()> {
 	let ptr = param_i32(params, 0)? as usize;
 	let len = param_i32(params, 1)? as usize;
-	let memory = caller.data().memory;
+	let memory = caller.data().memory.unwrap();
 	let mut rng = caller.data_mut().wasi.rng;
 	let mut bytes = vec![0u8; len];
 	for b in bytes.iter_mut() {
@@ -1130,7 +1149,7 @@ fn wasi_clock_time_get(
 ) -> Result<()> {
 	let id = param_i32(params, 0)?;
 	let out = param_i64(params, 1)? as usize;
-	let memory = caller.data().memory;
+	let memory = caller.data().memory.unwrap();
 	let ns = if id == 0 {
 		SystemTime::now()
 			.duration_since(UNIX_EPOCH)
@@ -1159,7 +1178,7 @@ fn wasi_fd_write(
 	let iovs = param_i32(params, 1)? as u32;
 	let n = param_i32(params, 2)? as u32;
 	let nwritten = param_i32(params, 3)? as usize;
-	let memory = caller.data().memory;
+	let memory = caller.data().memory.unwrap();
 	match caller.data().wasi.fds.get(&fd) {
 		Some(Fd::Stdout) | Some(Fd::Stderr) => {}
 		_ => {
@@ -1195,7 +1214,7 @@ fn wasi_fd_read(
 	let iovs = param_i32(params, 1)? as u32;
 	let n = param_i32(params, 2)? as u32;
 	let nread = param_i32(params, 3)? as usize;
-	let memory = caller.data().memory;
+	let memory = caller.data().memory.unwrap();
 	let iov = read_iovs(&memory, &*caller, iovs, n)?;
 	if fd == 0 {
 		if caller.data().wasi.stdin.is_empty() {
@@ -1265,7 +1284,7 @@ fn wasi_poll_oneoff(
 		set_result(results, 0, Val::I32(EINVAL))?;
 		return Ok(());
 	}
-	let memory = caller.data().memory;
+	let memory = caller.data().memory.unwrap();
 	// The kernel's idle waits on a clock subscription. A synchronous host
 	// cannot park the engine thread, so it reports the clock event at once:
 	// the kernel's timer advances and its scheduler can run the ready tasks.
@@ -1318,7 +1337,7 @@ fn wasi_fd_prestat_get(
 ) -> Result<()> {
 	let fd = param_i32(params, 0)? as u32;
 	let buf = param_i32(params, 1)? as usize;
-	let memory = caller.data().memory;
+	let memory = caller.data().memory.unwrap();
 	let name_len = match caller.data().wasi.fds.get(&fd) {
 		Some(Fd::Dir { name, .. }) => Some(name.len() as u32),
 		_ => None,
@@ -1346,7 +1365,7 @@ fn wasi_path_open(
 	let path_len = param_i32(params, 3)? as usize;
 	let oflags = param_i32(params, 4)? as u32;
 	let opened = param_i32(params, 8)? as usize;
-	let memory = caller.data().memory;
+	let memory = caller.data().memory.unwrap();
 	let raw = read_mem(&memory, &*caller, path, path_len)?;
 	let name = String::from_utf8_lossy(&raw)
 		.trim_start_matches('/')
@@ -1408,7 +1427,7 @@ fn wasi_fd_filestat_get(
 ) -> Result<()> {
 	let fd = param_i32(params, 0)? as u32;
 	let buf = param_i32(params, 1)? as usize;
-	let memory = caller.data().memory;
+	let memory = caller.data().memory.unwrap();
 	let (filetype, size) = match caller.data().wasi.fds.get(&fd) {
 		Some(Fd::File { data, .. }) => (FILETYPE_REGULAR_FILE, data.len() as u64),
 		Some(Fd::Dir { .. }) => (FILETYPE_DIRECTORY, 0),

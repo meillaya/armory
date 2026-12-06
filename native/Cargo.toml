@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+	"crates/armory-host-abi",
 	"crates/armory-core",
 	"crates/armory-wasm",
 ]
@@ -19,4 +20,3 @@ serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
 wasmtime = "51"
-

@@ -46,18 +46,22 @@ pub use tty::{
     encode_attach_payload, encode_frame, encode_open_payload, encode_resize_payload,
     validate_session_id, AttachOptions, DetachRequest, ExecRequest, ExecResult, KwttyConfig,
     KwttyError, KwttyErrorCode, KwttyEvent, KwttyHost, PtyEnd, PtyMode, SessionKey, SpawnRequest,
-    TermSize, TtyFrame, TtyFrameParser, TtySession, TtySessionSnapshot, TTY_DETACH_TIMEOUT_MS,
-    TTY_FEATURE_CONNECT, TTY_FEATURE_DETACH, TTY_FEATURE_PIPES, TTY_FEATURE_USER,
-    TTY_FLAG_CRITICAL, TTY_HEADER_SIZE, TTY_MAX_PAYLOAD, TTY_MAX_WRITE, TTY_OPEN,
-    TTY_OPT_CRITICAL, TTY_PORT, TTY_SIGNALS, TTY_VERSION,
+    TermSize, TtyFrame, TtyFrameParser, TtySession, TtySessionSnapshot, DEFAULT_COLS,
+    DEFAULT_MAX_BUFFER, DEFAULT_ROWS, DEFAULT_TERM, DEFAULT_TIMEOUT_MS, TTY_DATA,
+    TTY_DETACH_TIMEOUT_MS, TTY_EOF, TTY_ERROR, TTY_EXIT, TTY_FEATURE_CONNECT, TTY_FEATURE_DETACH,
+    TTY_FEATURE_PIPES, TTY_FEATURE_USER, TTY_FLAG_CRITICAL, TTY_HEADER_SIZE, TTY_MAX_PAYLOAD,
+    TTY_MAX_WRITE, TTY_OPEN, TTY_OPENED, TTY_OPT_ARG, TTY_OPT_ATTACH, TTY_OPT_CONNECT,
+    TTY_OPT_CRITICAL, TTY_OPT_CWD, TTY_OPT_DETACH, TTY_OPT_ENV, TTY_OPT_PIPES, TTY_OPT_REPLAY,
+    TTY_OPT_TERM, TTY_OPT_USER, TTY_PORT, TTY_RESIZE, TTY_SIGNAL, TTY_SIGNALS, TTY_STDERR,
+    TTY_VERSION,
 };
 pub use vsock::{
-    ConnKey, ConnState, GuestMemory, KeepKey, VsockBlocker, VsockClose, VsockConfig,
-    VsockConnSnapshot, VsockError, VsockErrorCode, VsockEvent, VsockHeader, VsockHost,
-    VsockRestore, VsockSnapshot, VsockStats, VSOCK_GUEST_CID, VSOCK_HEADER_SIZE, VSOCK_HOST_CID,
-    VSOCK_INIT_ENODEV, VSOCK_OP_CREDIT_REQUEST, VSOCK_OP_CREDIT_UPDATE, VSOCK_OP_REQUEST,
-    VSOCK_OP_RESPONSE, VSOCK_OP_RST, VSOCK_OP_RW, VSOCK_OP_SHUTDOWN, VSOCK_SEND_EAGAIN,
-    VSOCK_SHUTDOWN_RCV, VSOCK_SHUTDOWN_SEND, VSOCK_TYPE_STREAM,
+    ConnKey, ConnState, KeepKey, VsockBlocker, VsockClose, VsockConfig, VsockConnSnapshot,
+    VsockError, VsockErrorCode, VsockEvent, VsockHeader, VsockHost, VsockRestore, VsockSnapshot,
+    VsockStats, VSOCK_GUEST_CID, VSOCK_HEADER_SIZE, VSOCK_HOST_CID, VSOCK_INIT_ENODEV,
+    VSOCK_OP_CREDIT_REQUEST, VSOCK_OP_CREDIT_UPDATE, VSOCK_OP_REQUEST, VSOCK_OP_RESPONSE,
+    VSOCK_OP_RST, VSOCK_OP_RW, VSOCK_OP_SHUTDOWN, VSOCK_SEND_EAGAIN, VSOCK_SHUTDOWN_RCV,
+    VSOCK_SHUTDOWN_SEND, VSOCK_TYPE_STREAM,
 };
 
 /// Guest linear memory as the host sees it.
@@ -72,6 +76,37 @@ pub trait GuestMemory {
 
     /// Copy `src` into guest memory at `offset`.
     fn write(&mut self, offset: u32, src: &[u8]) -> bool;
+}
+
+/// A [`GuestMemory`] built from two closures, for a host that does not want
+/// to define a type. `read` is called with a guest offset and the buffer to
+/// fill; `write` with a guest offset and the bytes to copy.
+pub struct GuestMemoryFns<R, W> {
+    /// Read a range of guest memory.
+    pub read: R,
+    /// Write a range of guest memory.
+    pub write: W,
+}
+
+impl<R, W> GuestMemoryFns<R, W> {
+    /// Build the adapter.
+    pub fn new(read: R, write: W) -> Self {
+        Self { read, write }
+    }
+}
+
+impl<R, W> GuestMemory for GuestMemoryFns<R, W>
+where
+    R: Fn(u32, &mut [u8]) -> bool,
+    W: FnMut(u32, &[u8]) -> bool,
+{
+    fn read(&self, offset: u32, dst: &mut [u8]) -> bool {
+        (self.read)(offset, dst)
+    }
+
+    fn write(&mut self, offset: u32, src: &[u8]) -> bool {
+        (self.write)(offset, src)
+    }
 }
 
 impl GuestMemory for Vec<u8> {

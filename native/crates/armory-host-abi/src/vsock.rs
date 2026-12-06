@@ -303,9 +303,7 @@ impl VsockHeader {
 /// connections, or the ephemeral port [`VsockHost::connect`] picked);
 /// `remote_port` is the guest's port. Incoming packets have
 /// `dst_port == local_port` and `src_port == remote_port`.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ConnKey {
     /// The host's port.
     pub local_port: u32,
@@ -333,9 +331,7 @@ impl ConnKey {
 }
 
 /// One entry of the `keep` set: `(guest port, host port)`.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct KeepKey {
     /// The guest's (local) port.
     pub guest_port: u32,
@@ -610,7 +606,6 @@ pub enum VsockEvent {
 
 #[derive(Debug)]
 struct Listener {
-    port: u32,
     pending: VecDeque<ConnKey>,
 }
 
@@ -828,11 +823,11 @@ impl VsockHost {
         self.rx_max = rx_max;
         if rx_max > VSOCK_HEADER_SIZE as u32 {
             self.max_payload = (rx_max - VSOCK_HEADER_SIZE as u32).min(self.config.max_payload_cap);
+        } else {
+            self.max_payload = 0;
         }
-        self.events.push_back(VsockEvent::DeviceReady {
-            guest_cid,
-            rx_max,
-        });
+        self.events
+            .push_back(VsockEvent::DeviceReady { guest_cid, rx_max });
         VSOCK_SEND_OK
     }
 
@@ -943,8 +938,12 @@ impl VsockHost {
         }
         self.rx.pop_front();
         self.rx_bytes -= len;
-        self.stats.to_guest += 1;
-        self.stats.to_guest_bytes += len as u64;
+        if copy.is_some() {
+            self.stats.to_guest += 1;
+            self.stats.to_guest_bytes += len as u64;
+        } else {
+            self.stats.dropped += 1;
+        }
         len as i32
     }
 
@@ -1058,7 +1057,6 @@ impl VsockHost {
         self.listeners.insert(
             port,
             Listener {
-                port,
                 pending: VecDeque::new(),
             },
         );
@@ -1284,7 +1282,8 @@ impl VsockHost {
             self.flush_connection(conn);
             return Ok(());
         }
-        self.send_shutdown(conn, flags)
+        self.send_shutdown(conn, flags);
+        Ok(())
     }
 
     /// Graceful close: what was written is flushed, then both directions
@@ -1311,10 +1310,7 @@ impl VsockHost {
             c.shut_wanted |= VSOCK_SHUTDOWN_RCV | VSOCK_SHUTDOWN_SEND;
         }
         self.flush_connection(conn);
-        let empty = self
-            .conns
-            .get(&conn)
-            .is_some_and(|c| c.tx.is_empty());
+        let empty = self.conns.get(&conn).is_some_and(|c| c.tx.is_empty());
         if empty {
             self.send_shutdown(conn, VSOCK_SHUTDOWN_RCV | VSOCK_SHUTDOWN_SEND);
         }
@@ -1371,8 +1367,7 @@ impl VsockHost {
                             match conn.credit_request_at_ms {
                                 None => update_credit_time = true,
                                 Some(at)
-                                    if now_ms.saturating_sub(at)
-                                        >= self.config.credit_retry_ms =>
+                                    if now_ms.saturating_sub(at) >= self.config.credit_retry_ms =>
                                 {
                                     request_credit = true;
                                 }
@@ -1416,6 +1411,22 @@ impl VsockHost {
     /// Drain the event queue.
     pub fn drain_events(&mut self) -> Vec<VsockEvent> {
         self.events.drain(..).collect()
+    }
+
+    /// Take the oldest event, if any. This lets more than one consumer
+    /// share the host (for example kwtty and a future 9p server): visit the
+    /// events, handle the ones addressed to you, and put the rest back with
+    /// [`Self::push_events_front`].
+    pub fn next_event(&mut self) -> Option<VsockEvent> {
+        self.events.pop_front()
+    }
+
+    /// Put events back at the front of the queue, preserving their order.
+    pub fn push_events_front(&mut self, events: impl IntoIterator<Item = VsockEvent>) {
+        let events: Vec<VsockEvent> = events.into_iter().collect();
+        for event in events.into_iter().rev() {
+            self.events.push_front(event);
+        }
     }
 
     /// Look at the next event without removing it.
@@ -1482,7 +1493,7 @@ impl VsockHost {
         self.max_payload = if self.rx_max > VSOCK_HEADER_SIZE as u32 {
             (self.rx_max - VSOCK_HEADER_SIZE as u32).min(self.config.max_payload_cap)
         } else {
-            self.config.initial_max_payload
+            0
         };
         self.keep = restore.keep.clone();
         self.probed = true;
@@ -1517,12 +1528,7 @@ impl VsockHost {
                 ),
             ));
         }
-        let mut conn = Connection::new(
-            key,
-            ConnState::Established,
-            self.config.buffer_size,
-            None,
-        );
+        let mut conn = Connection::new(key, ConnState::Established, self.config.buffer_size, None);
         conn.rx_cnt = saved.rx_cnt;
         conn.fwd_cnt = saved.fwd_cnt;
         conn.sent_fwd = saved.sent_fwd;
@@ -1554,6 +1560,23 @@ impl VsockHost {
         n
     }
 
+    /// Remove one closed connection if its buffered received data has been
+    /// drained. Returns true when it was removed.
+    pub fn reap_closed_connection(&mut self, conn: ConnKey) -> bool {
+        let removable = self
+            .conns
+            .get(&conn)
+            .is_some_and(|c| c.state == ConnState::Closed && c.rx.is_empty());
+        if !removable {
+            return false;
+        }
+        self.conns.remove(&conn);
+        for listener in self.listeners.values_mut() {
+            listener.pending.retain(|c| *c != conn);
+        }
+        true
+    }
+
     /// The number of connections not yet closed.
     pub fn open_connections(&self) -> usize {
         self.conns
@@ -1576,6 +1599,17 @@ impl VsockHost {
     }
 
     fn push_packet(&mut self, packet: Vec<u8>) -> Result<(), VsockError> {
+        if self.probed && self.rx_max != 0 && packet.len() > self.rx_max as usize {
+            self.stats.dropped += 1;
+            return Err(VsockError::new(
+                VsockErrorCode::PacketTooLarge,
+                format!(
+                    "packet is {} bytes; the guest takes at most {}",
+                    packet.len(),
+                    self.rx_max
+                ),
+            ));
+        }
         if self.rx.len() >= self.config.max_queued_packets
             || self.rx_bytes + packet.len() > self.config.max_queued_bytes
         {
@@ -1632,12 +1666,7 @@ impl VsockHost {
             self.refuse_packet(header);
             return;
         }
-        let mut conn = Connection::new(
-            key,
-            ConnState::Established,
-            self.config.buffer_size,
-            None,
-        );
+        let mut conn = Connection::new(key, ConnState::Established, self.config.buffer_size, None);
         conn.peer_buf_alloc = header.buf_alloc;
         conn.peer_fwd_cnt = header.fwd_cnt;
         self.conns.insert(key, conn);
@@ -1652,17 +1681,11 @@ impl VsockHost {
         });
     }
 
-    fn on_connection_packet(
-        &mut self,
-        key: ConnKey,
-        header: VsockHeader,
-        payload: &[u8],
-    ) {
+    fn on_connection_packet(&mut self, key: ConnKey, header: VsockHeader, payload: &[u8]) {
         let mut violation = false;
         let mut connected = false;
         let mut request_credit = false;
         let mut close: Option<(VsockClose, bool)> = None;
-        let mut connect_failed = false;
         {
             let Some(conn) = self.conns.get_mut(&key) else {
                 return;
@@ -1713,10 +1736,22 @@ impl VsockHost {
                 VSOCK_OP_RST => {
                     if conn.state == ConnState::Connecting {
                         close = Some((VsockClose::Refused, false));
-                        connect_failed = true;
                     } else if conn.state != ConnState::Closed {
-                        self.stats.resets += 1;
-                        close = Some((VsockClose::Reset, false));
+                        // A host that already sent both SHUTDOWNs gets an
+                        // orderly close when the guest answers with RST; a
+                        // reset from an open connection is a reset.
+                        let orderly = conn.shut_sent == (VSOCK_SHUTDOWN_RCV | VSOCK_SHUTDOWN_SEND);
+                        if !orderly {
+                            self.stats.resets += 1;
+                        }
+                        close = Some((
+                            if orderly {
+                                VsockClose::Closed
+                            } else {
+                                VsockClose::Reset
+                            },
+                            false,
+                        ));
                     }
                 }
                 VSOCK_OP_CREDIT_REQUEST => {
@@ -1733,10 +1768,6 @@ impl VsockHost {
         }
         if let Some((how, send_rst)) = close {
             self.finish_connection(key, how, send_rst, false);
-            if connect_failed {
-                // finish_connection emits ConnectFailed for a connecting
-                // connection, which is exactly the JS `ECONNREFUSED` path.
-            }
             return;
         }
         if connected {
@@ -1817,13 +1848,11 @@ impl VsockHost {
         if conn.state != ConnState::Established {
             return false;
         }
-        let buf = conn
-            .buffer_size
-            .min(if conn.peer_buf_alloc == 0 {
-                conn.buffer_size
-            } else {
-                conn.peer_buf_alloc
-            });
+        let buf = conn.buffer_size.min(if conn.peer_buf_alloc == 0 {
+            conn.buffer_size
+        } else {
+            conn.peer_buf_alloc
+        });
         let unacked = conn.rx_cnt.wrapping_sub(conn.sent_fwd);
         let peer_free = i64::from(buf) - i64::from(unacked);
         peer_free < i64::from(buf) / 2 && conn.fwd_cnt != conn.sent_fwd
@@ -1910,10 +1939,7 @@ impl VsockHost {
             let Some(conn) = self.conns.get(&key) else {
                 return;
             };
-            if conn.state == ConnState::Established
-                && conn.tx.is_empty()
-                && conn.shut_wanted != 0
-            {
+            if conn.state == ConnState::Established && conn.tx.is_empty() && conn.shut_wanted != 0 {
                 Some(conn.shut_wanted)
             } else {
                 None
@@ -1948,13 +1974,7 @@ impl VsockHost {
         }
     }
 
-    fn finish_connection(
-        &mut self,
-        key: ConnKey,
-        how: VsockClose,
-        send_rst: bool,
-        drop_rx: bool,
-    ) {
+    fn finish_connection(&mut self, key: ConnKey, how: VsockClose, send_rst: bool, drop_rx: bool) {
         let (was_connecting, local_port, remote_port) = {
             let Some(conn) = self.conns.get_mut(&key) else {
                 return;
@@ -1994,7 +2014,7 @@ impl VsockHost {
             let code = match how {
                 VsockClose::Refused => VsockErrorCode::ConnectionRefused,
                 VsockClose::TimedOut => VsockErrorCode::TimedOut,
-                VsockClose::Aborted | VsockClose::KernelExited => {
+                VsockClose::Aborted | VsockClose::KernelExited | VsockClose::Restored => {
                     VsockErrorCode::ConnectionAborted
                 }
                 _ => VsockErrorCode::ConnectionReset,
@@ -2004,6 +2024,7 @@ impl VsockHost {
                 VsockClose::TimedOut => "no answer from the guest in time".to_string(),
                 VsockClose::Aborted => "the connect was aborted".to_string(),
                 VsockClose::KernelExited => "the kernel exited".to_string(),
+                VsockClose::Restored => "a snapshot was restored".to_string(),
                 _ => "the connection ended before it was established".to_string(),
             };
             self.events.push_back(VsockEvent::ConnectFailed {

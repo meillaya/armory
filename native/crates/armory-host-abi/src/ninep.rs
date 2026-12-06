@@ -287,7 +287,7 @@ impl PutSpec {
 /// This is *not* the wire server; see the module docs. It validates the
 /// configuration before boot and produces the guest commands the host runs
 /// through [`crate::tty::KwttyHost::exec`] once kwtty answers.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NinepConfig {
     /// The vsock port the future 9p server listens on (`P9_PORT`).
     pub port: u32,
@@ -297,6 +297,12 @@ pub struct NinepConfig {
     pub puts: Vec<PutSpec>,
     /// Export names for the 9p sessions; the host generates one per mount.
     pub export_names: Vec<String>,
+}
+
+impl Default for NinepConfig {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl NinepConfig {

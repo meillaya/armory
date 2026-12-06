@@ -10,5 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+armory-core = { path = "../armory-core" }
+serde_json.workspace = true
 wasmtime.workspace = true
 

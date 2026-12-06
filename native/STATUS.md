@@ -54,73 +54,45 @@ pure Rust port of the format/planner/ABI layer:
 - `kw_fault` v2 offsets/class/pending table are an independent transcription;
   the GPL-2.0 `kernel/kwtrace.h` was not copied.
 
-## Blocker: native restore of a Node `.armory` snapshot traps
+## Native snapshot and restore work
 
-The native host cannot yet restore an existing Node snapshot (checkpoint 0 of
-`/tmp/chaos-loop`, and a fresh `/tmp/jitoff` recording): it reaches
-`kw_resume` and traps with **`uninitialized element`**:
+The first snapshot/restore attempt trapped, and the cause was found: the host
+copied the snapshot memory **before** instantiation, so the module's active
+data segments overwrote the saved kernel state. The JS `loadSnapshot` copies
+**after** instantiate. With that fixed, and with the ABI spec's empty restore
+table (the kernel marks every parked task `TIF_NEVER_RUN`, so every first
+switch is `isNew=1` on a fresh stack):
 
-```
-0: ... vmlinux.unstripped!ktime_get
-1: ... vmlinux.unstripped!cpu_startup_entry
-2: ... vmlinux.unstripped!kw_resume
-```
+- **Native Asyncify snapshot**: boot to the shell, raise `IRQ_SNAPSHOT|DROP_CACHES`
+  at switch 250, park, copy the 256 MiB memory + free map at
+  `wasm_snapshot_point`, unwind the root with `asyncify_start_unwind`, stop
+  after `stop_unwind`; the host writes `native/artifacts/native-shell.armory`
+  (22 MiB snapshot, 3.1 MiB inline artifact, sha `a5113fd0...`).
+- **Native restore**: `--restore-artifact native-shell.armory` starts with an
+  empty task table, calls `kw_resume`, and the shell runs
+  `echo native-restore; uname -r` -> `native-restore`, `7.3.4+`.
+- **Existing Node artifact restore**: `/tmp/chaos-loop/snapshots/000.armory`
+  (recorded by the Node/JSPI host) restores on the native Asyncify host and
+  runs `echo node-artifact-restored; uname -r` -> `node-artifact-restored`,
+  `7.3.4+`. The snapshots are engine-independent once the memory is copied in
+  the right order; the earlier "uninitialized element" trap was this bug.
 
-The same artifact restores in Node (`node src/cli.mjs fire ...` -> `7.3.4+`,
-exit 0). The trap happens on:
+The ABI spec is in `native/docs/abi.md` (84 imports, WASI layouts, Asyncify
+contract, snapshot/park/restore, vsock/kwtty/pty, GPL boundary, verification
+ledger). It confirms the empty-table rule and the `start_unwind` stop snapshot.
 
-- the **Asyncify-transformed** module and the **original JSPI** module
-  (`--plain`), so it is not the Asyncify transform alone;
-- a snapshot recorded with `jit:false` and with the default JIT, so the JIT
-  tier is not the sole cause;
-- the host's `wasm_snapshot_point` returning 0 and the whole 256 MiB memory
-  being copied before `kw_resume`.
+## What remains
 
-Likely causes, in order of suspicion:
-
-1. **A host-side table/global state the JS `loadSnapshot` has and the native
-   host lacks.** The JS host sets `wasm_host_irqs` (0 without a console
-   resize) and the monotonic offset; neither is a table. The JS `boot()`
-   also runs `jit.attach` and `WebAssembly.promising(ret_from_fork)` /
-   `kw_resume`; the JSPI wrapping is the important semantic: the kernel's
-   `kw_resume` expects its first `wasm_switch_to` to **suspend**, and a
-   synchronous native `kw_resume` does not.
-2. **The JSPI snapshot's task/engine stacks.** The snapshot format has no
-   `resumers` map or engine stacks (only memory, free map, mono, console,
-   input, disks, devices, ttys). The JS host's `resumers` map is rebuilt only
-   by running; a native host using a different suspension engine (Asyncify or
-   sync) may be unable to resume the snapshot's task set. This is the
-   "snapshot task map" risk from the earlier Rust-host notes.
-3. **Table index/initialization differences** between the V8/Node instance
-   and the Wasmtime instance (the trap is at a wasm `call_indirect` in
-   `ktime_get`; the null element is not yet identified).
-
-The next diagnostic is a side-by-side trace of the first 20 `call_indirect`
-indices/table contents and the first host imports of `kw_resume` in Node vs
-the native host; then either supply the missing table/global, or confirm the
-engine-stack incompatibility.
-
-## Architectural consequence
-
-Even with the restore fixed, the **Asyncify** module's snapshots are not
-necessarily loadable by the browser's current **JSPI** host: the browser page
-(Chrome/Edge 137+) runs the original module under V8 JSPI. The `.armory`
-artifact's snapshot format does not store the engine's stacks, so the host
-that restores it must use a compatible suspension model. The options are:
-
-1. **Asyncify everywhere**: native Rust/Wasmtime host + a browser Asyncify
-   host; native-recorded artifacts open in the page; existing Node/JSPI
-   artifacts stay on the existing page path. Keeps the low-level CLI goal,
-   adds a browser host layer.
-2. **JSPI everywhere / V8 host**: keep Node (or embed V8) as the VM host for
-   compatibility; the native CLI is only an orchestrator. Loses the
-   low-level goal.
-3. **Standard stack-switching**: rebuild the kernel and both hosts on the
-   wasm stack-switching proposal (Wasmtime 52 has `wasm_stack_switching`).
-   Future-proof, largest change.
-
-The current Phase 0 host is useful in all three: the imports, WASI, console,
-bundle parser, task table and measurements are engine-building blocks.
+- **vsock / kwtty / detachable pty** (the ABI spec §5): needed for `vm.exec`,
+  `record --points`'s wrapper, `fire`/`chaos` point restore, and 9p `--put`.
+  Largest host surface left.
+- **Native CLI**: `armory fire` (restore + console command), `serve`, then
+  `record`/`chaos`. The current spike binary is the host prototype.
+- **Browser Asyncify host**: the user chose "Asyncify everywhere"; native
+  findings need a browser host for the Asyncify module. The current page's
+  JSPI host remains for the existing Node/JSPI artifacts.
+- **200-branch native chaos**: depends on vsock/pty (or a console-only
+  workload) and the native CLI.
 
 ## Commands
 
@@ -132,10 +104,20 @@ cargo build --release -p armory-wasm      # host binary
 ./target/release/armory-host-spike \
   --kernel artifacts/kwtrace-asyncify.wasm \
   --max-switches 1000 --wall-ms 3000 --input 'echo hello; uname -r'
-# restore an existing Node checkpoint (currently traps)
+# native snapshot of the shell (continue-free stop snapshot)
 ./target/release/armory-host-spike \
   --kernel artifacts/kwtrace-asyncify.wasm \
-  --restore /tmp/snap-mem.bin --wall-ms 3000
+  --snapshot artifacts/native-shell.armory --snapshot-at-switch 250 --wall-ms 6000
+# restore the native snapshot and run a command
+./target/release/armory-host-spike \
+  --kernel artifacts/kwtrace-asyncify.wasm \
+  --restore-artifact artifacts/native-shell.armory --wall-ms 3000 \
+  --input 'echo native-restore; uname -r'
+# restore an existing Node checkpoint
+./target/release/armory-host-spike \
+  --kernel artifacts/kwtrace-asyncify.wasm \
+  --restore-artifact /tmp/chaos-loop/snapshots/000.armory --wall-ms 3000 \
+  --input 'echo node-artifact-restored; uname -r'
 ```
 
 Logs: `/tmp/host-boot3.log` (shell + command), `/tmp/host-restore.log` and

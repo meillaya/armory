@@ -19,13 +19,19 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
+use armory_core::artifact::{read_artifact, write_artifact, ArtifactWrite};
+use armory_core::chunk::{sha256, ChunkStore};
+use armory_core::journal::KernelMeta;
+use armory_core::snapshot::Snapshot;
+use serde_json::Value;
 use wasmtime::{
-	AsContext, AsContextMut, Caller, Config, Engine, Func, Instance, Linker, Memory, MemoryType, Module,
-	Store, Val, ValType,
+	AsContext, AsContextMut, Caller, Config, Engine, Func, Instance, Linker, Memory, MemoryType,
+	Module, Store, Val, ValType,
 };
 
 const STRIDE: u32 = 256 * 1024;
@@ -41,6 +47,7 @@ const ENOTDIR: i32 = 54;
 const FILETYPE_CHARACTER_DEVICE: u8 = 2;
 const FILETYPE_DIRECTORY: u8 = 3;
 const FILETYPE_REGULAR_FILE: u8 = 4;
+const IRQ_SNAPSHOT: i32 = 8;
 
 #[derive(Debug, Clone, Copy)]
 enum Root {
@@ -82,6 +89,12 @@ struct WasiState {
 	stdin: VecDeque<u8>,
 }
 
+struct SnapshotCapture {
+	memory: Vec<u8>,
+	free_bytes: u64,
+	monotonic_ms: f64,
+}
+
 struct State {
 	memory: Memory,
 	wasi: WasiState,
@@ -105,6 +118,14 @@ struct State {
 	wall_ms: u64,
 	started: Instant,
 	initial_root: Root,
+	snapshot_path: Option<PathBuf>,
+	store_path: PathBuf,
+	kernel_meta: Option<KernelMeta>,
+	banner: String,
+	irq: Option<u32>,
+	snapshot_armed: bool,
+	snapshot_at_switch: u32,
+	snapshot: Option<SnapshotCapture>,
 }
 
 fn main() -> Result<()> {
@@ -115,6 +136,11 @@ fn main() -> Result<()> {
 	let mut wall_ms = 0u64;
 	let mut input = String::new();
 	let mut restore: Option<Vec<u8>> = None;
+	let mut restore_artifact: Option<PathBuf> = None;
+	let mut restore_input: Vec<u8> = Vec::new();
+	let mut snapshot_path: Option<PathBuf> = None;
+	let mut snapshot_at_switch = 0u32;
+	let mut store_path = armory_core::chunk::default_store_location();
 	let mut plain = false;
 	let mut dump = false;
 	while let Some(arg) = args.next() {
@@ -128,13 +154,45 @@ fn main() -> Result<()> {
 				let path = args.next().context("--restore needs a file")?;
 				restore = Some(fs::read(&path).with_context(|| format!("reading {path}"))?);
 			}
+			"--restore-artifact" => {
+				restore_artifact = Some(PathBuf::from(args.next().context("--restore-artifact needs a file")?));
+			}
+			"--snapshot" => {
+				snapshot_path = Some(PathBuf::from(args.next().context("--snapshot needs a file")?));
+			}
+			"--snapshot-at-switch" => {
+				snapshot_at_switch = args.next().context("--snapshot-at-switch needs a number")?.parse()?;
+			}
+			"--store" => {
+				store_path = PathBuf::from(args.next().context("--store needs a directory")?);
+			}
 			"--plain" => plain = true,
 			"--dump" => dump = true,
 			other => bail!("unknown argument {other}"),
 		}
 	}
 	let bytes = fs::read(&kernel).with_context(|| format!("reading {kernel}"))?;
+	let kernel_sha = sha256(&bytes);
 	let (initrd, cmdline) = bundle_parts(&bytes)?;
+	if let Some(path) = &restore_artifact {
+		let mut store = ChunkStore::new(store_path.clone());
+		let artifact = read_artifact(path, &mut store)
+			.with_context(|| format!("reading artifact {}", path.display()))?;
+		let snapshot = Snapshot::decode(&artifact.snapshot)
+			.with_context(|| format!("decoding snapshot {}", path.display()))?;
+		restore_input = snapshot.input.clone();
+		let snapshot_mib = snapshot.memory.len() / (1024 * 1024);
+		let free_bytes = snapshot.free_bytes;
+		let cpus = snapshot.cpus;
+		restore = Some(snapshot.memory);
+		println!(
+			"host: artifact {} -> snapshot {} MiB, freeBytes {}, cpus {}",
+			path.display(),
+			snapshot_mib,
+			free_bytes,
+			cpus
+		);
+	}
 	let cmdline = cmdline.unwrap_or_else(|| "console=hvc0 rdinit=/init".to_string());
 	println!(
 		"host: kernel {kernel} ({} bytes), initrd {} bytes, cmdline {:?}",
@@ -185,6 +243,14 @@ fn main() -> Result<()> {
 			wall_ms,
 			started: Instant::now(),
 			initial_root: if restore.is_some() { Root::Resume } else { Root::Start },
+			snapshot_path,
+			store_path: store_path.clone(),
+			kernel_meta: None,
+			banner: String::new(),
+			irq: None,
+			snapshot_armed: false,
+			snapshot_at_switch,
+			snapshot: None,
 		},
 	);
 	// The state's memory above is a placeholder handle; create the real one in
@@ -197,10 +263,6 @@ fn main() -> Result<()> {
 		&mut store,
 		MemoryType::new(pages, Some(pages)).map_err(|e| anyhow!("{e}"))?,
 	)?;
-	if let Some(memory_bytes) = &restore {
-		memory.write(&mut store, 0, memory_bytes)?;
-		println!("host: restored {} MiB of guest memory", memory_bytes.len() / (1024 * 1024));
-	}
 	store.data_mut().memory = memory;
 	{
 		let wasi = &mut store.data_mut().wasi;
@@ -225,6 +287,9 @@ fn main() -> Result<()> {
 			wasi.stdin.extend(b"\x1b[1;1R");
 			wasi.stdin.extend(input.bytes());
 			wasi.stdin.push_back(b'\n');
+		}
+		if !restore_input.is_empty() {
+			wasi.stdin.extend(restore_input.iter().copied());
 		}
 	}
 
@@ -259,6 +324,14 @@ fn main() -> Result<()> {
 	let instance: Instance = linker
 		.instantiate(&mut store, &module)
 		.map_err(|e| anyhow!("instantiating: {e}"))?;
+	// The snapshot memory must be copied AFTER instantiation: active data
+	// segments are applied to the fresh memory at instantiate, and the JS
+	// restore model copies the snapshot after that (loadSnapshot). Copying
+	// before would let the data segments overwrite the saved kernel state.
+	if let Some(memory_bytes) = &restore {
+		memory.write(&mut store, 0, memory_bytes)?;
+		println!("host: restored {} MiB of guest memory", memory_bytes.len() / (1024 * 1024));
+	}
 	let start = instance.get_func(&mut store, "_start").context("_start")?;
 	let resume = instance.get_func(&mut store, "kw_resume").context("kw_resume")?;
 	let ret_from_fork = instance.get_func(&mut store, "ret_from_fork").context("ret_from_fork")?;
@@ -276,15 +349,36 @@ fn main() -> Result<()> {
 	// value is read lazily in the switch import; reading it here would be zero.
 	let arena_sym = global_u32(&mut store, &instance, "kw_asyncify_arena")?;
 	let bytes_sym = global_u32(&mut store, &instance, "kw_asyncify_bytes")?;
-	let banner = instance
+	let banner_ptr = instance
 		.get_global(&mut store, "linux_banner")
 		.map(|_g| global_u32(&mut store, &instance, "linux_banner").unwrap_or(0))
 		.unwrap_or(0);
-	if banner != 0 {
-		let bytes = read_mem(&store.data().memory, &store, banner as usize, 128).unwrap_or_default();
-		let text: String = bytes.iter().take_while(|b| **b != 0).map(|b| *b as char).collect();
-		println!("host: linux_banner {text:?}");
+	let mut banner = String::new();
+	if banner_ptr != 0 {
+		let bytes = read_mem(&store.data().memory, &store, banner_ptr as usize, 256).unwrap_or_default();
+		banner = bytes.iter().take_while(|b| **b != 0).map(|b| *b as char).collect();
+		println!("host: linux_banner {banner:?}");
 	}
+	// wasm_host_irqs is an immutable global holding the linear address of the
+	// kernel's IRQ word; the host writes the bits into memory there.
+	let irq = match instance.get_global(&mut store, "wasm_host_irqs") {
+		Some(_) => Some(global_u32(&mut store, &instance, "wasm_host_irqs")?),
+		None => None,
+	};
+	if let Some(addr) = irq {
+		println!("host: IRQ word at {addr:#x}");
+	}
+	let release = banner
+		.strip_prefix("Linux version ")
+		.and_then(|rest| rest.split(' ').next())
+		.unwrap_or("")
+		.to_string();
+	let kernel_meta = KernelMeta {
+		release,
+		source: "file".to_string(),
+		path: Some(kernel.clone()),
+		sha256: Some(kernel_sha.clone()),
+	};
 	{
 		let state = store.data_mut();
 		state.arena_sym = arena_sym;
@@ -294,19 +388,88 @@ fn main() -> Result<()> {
 		state.start_rewind = start_rewind;
 		state.stop_rewind = stop_rewind;
 		state.get_state = get_state;
+		state.banner = banner.clone();
+		state.kernel_meta = Some(kernel_meta);
+		state.irq = irq;
+	}
+	if restore.is_some() {
+		// Restore starts with an empty task table (ABI spec §4.3/§6.4):
+		// the kernel marks every parked task TIF_NEVER_RUN, so the first
+		// switch of each task is isNew=1 on a fresh stack. The arena base is
+		// read from the snapshot's own variables.
+		let memory = store.data().memory;
+		let arena = read_u32(&memory, &store, arena_sym as usize)?;
+		let arena_bytes = read_u32(&memory, &store, bytes_sym as usize)?;
+		let state = store.data_mut();
+		state.arena = arena;
+		state.arena_bytes = arena_bytes;
+		println!(
+			"host: restored arena {arena:#x} ({} MiB); task table starts empty",
+			arena_bytes / (1024 * 1024)
+		);
 	}
 
 	let t = Instant::now();
 	let result = run(&mut store, start, resume, ret_from_fork, restore.is_some());
 	println!("host: run finished in {:?} ({:?})", t.elapsed(), result);
 	match result {
-		Ok(()) => Ok(()),
+		Ok(()) => {
+			if store.data().snapshot.is_some() {
+				write_native_snapshot(&store)?;
+			}
+			Ok(())
+		}
 		Err(error) if format!("{error:#}").contains("host wall budget") => {
 			println!("host: wall budget reached; stopping the guest");
 			Ok(())
 		}
+		Err(error) if format!("{error:#}").contains("snapshot captured") => {
+			write_native_snapshot(&store)?;
+			Ok(())
+		}
 		Err(error) => Err(error),
 	}
+}
+
+fn write_native_snapshot(store: &Store<State>) -> Result<()> {
+	let Some(path) = store.data().snapshot_path.as_ref() else {
+		return Ok(());
+	};
+	let Some(capture) = store.data().snapshot.as_ref() else {
+		bail!("snapshot requested but not captured");
+	};
+	let state = store.data();
+	let mut snapshot = Snapshot::new(state.banner.clone(), capture.memory.clone());
+	snapshot.free_bytes = capture.free_bytes;
+	snapshot.monotonic_ms = capture.monotonic_ms;
+	snapshot.console_size = 0;
+	snapshot.input = Vec::new();
+	let encoded = snapshot.encode()?;
+	let mut chunk_store = ChunkStore::new(state.store_path.clone());
+	let kernel_meta = state
+		.kernel_meta
+		.as_ref()
+		.map(serde_json::to_value)
+		.transpose()?
+		.unwrap_or(Value::Null);
+	let wrote = write_artifact(
+		path,
+		&mut chunk_store,
+		ArtifactWrite::new(&encoded)
+			.inline()
+			.meta("kernel", kernel_meta)
+			.meta("engine", Value::String("asyncify".to_string()))
+			.meta("native", Value::Bool(true))
+			.meta("note", Value::String("native armory Wasmtime/Asyncify snapshot".to_string())),
+	)?;
+	println!(
+		"host: wrote native snapshot {} ({} MiB snapshot, {} bytes artifact, sha {})",
+		path.display(),
+		encoded.len() / (1024 * 1024),
+		wrote.snapshot.as_ref().map(|s| s.bytes).unwrap_or(0),
+		wrote.snapshot.as_ref().map(|s| s.sha256.as_str()).unwrap_or("")
+	);
+	Ok(())
 }
 
 fn make_args(cmdline: &str) -> Vec<Vec<u8>> {
@@ -507,13 +670,25 @@ fn dispatch(
 			bail!("host wall budget reached");
 		}
 	}
+	if !caller.data().snapshot_armed
+		&& caller.data().snapshot_path.is_some()
+		&& caller.data().snapshot_at_switch > 0
+		&& caller.data().switches >= caller.data().snapshot_at_switch
+	{
+		let memory = caller.data().memory;
+		if let Some(irq) = caller.data().irq {
+			// Bit 8: snapshot; bit 11: drop clean caches before the park.
+			write_u32(&memory, &mut *caller, irq as usize, (1 << IRQ_SNAPSHOT) | (1 << 11))?;
+		}
+		caller.data_mut().snapshot_armed = true;
+		println!(
+			"host: switch {} reached; snapshot IRQ 8/11 raised",
+			caller.data().switches
+		);
+	}
 	match name {
 		"wasm_switch_to" => switch(name, caller, params, results),
-		"wasm_snapshot_point" => {
-			// No snapshot is requested by the boot; answer "not parked".
-			set_result(results, 0, Val::I32(0))?;
-			Ok(())
-		}
+		"wasm_snapshot_point" => wasm_snapshot_point(caller, params, results),
 		"wasm_dump_stacktrace" => Ok(()),
 		"args_sizes_get" => wasi_args_sizes_get(caller, params, results),
 		"args_get" => wasi_args_get(caller, params, results),
@@ -563,6 +738,67 @@ fn stub(name: &str, results: &mut [Val], result_types: &[ValType]) -> Result<()>
 			other => bail!("unsupported result type {other:?} for {name}"),
 		};
 	}
+	Ok(())
+}
+
+fn wasm_snapshot_point(
+	caller: &mut Caller<'_, State>,
+	params: &[Val],
+	results: &mut [Val],
+) -> Result<()> {
+	let result = param_i32(params, 0)?;
+	let _blocker = param_i64(params, 1)?;
+	let free_map = param_i64(params, 2)? as u32;
+	let free_bits = param_i64(params, 3)? as u32;
+	if caller.data().snapshot_path.is_none() {
+		set_result(results, 0, Val::I32(0))?;
+		return Ok(());
+	}
+	if result != 0 {
+		set_result(results, 0, Val::I32(-16))?;
+		return Ok(());
+	}
+	// The snapshot task map is not saved: the kernel marks every parked task
+	// TIF_NEVER_RUN, so a restore starts with an empty host table and each
+	// first switch is isNew=1 on a fresh stack. Persisting a map here would
+	// rewind stacks that no longer exist (ABI spec §4.3).
+	let memory = caller.data().memory;
+	let mut mem = memory.data(&*caller).to_vec();
+	let bits = free_bits as usize;
+	let map_len = if bits > 0 { bits.div_ceil(8) } else { 0 };
+	let mut free = vec![0u8; map_len];
+	if map_len > 0 {
+		memory.read(&*caller, free_map as usize, &mut free)?;
+	}
+	let page = 4096usize;
+	let pages = bits.min(mem.len() / page).min(free.len() * 8);
+	let mut skipped = 0u64;
+	for p in 0..pages {
+		if free[p >> 3] & (1 << (p & 7)) != 0 {
+			let start = p * page;
+			mem[start..start + page].fill(0);
+			skipped += 1;
+		}
+	}
+	let monotonic_ms = caller.data().wasi.mono.elapsed().as_millis() as f64;
+	caller.data_mut().snapshot = Some(SnapshotCapture {
+		memory: mem,
+		free_bytes: skipped * page as u64,
+		monotonic_ms,
+	});
+	// A stop snapshot: unwind the root stack; the entry export returns and the
+	// run loop stops after stop_unwind. Do not return an error (that is a trap,
+	// not an Asyncify unwind).
+	let slice = caller
+		.data()
+		.current
+		.and_then(|cur| caller.data().tasks.get(&cur).map(|t| t.slice))
+		.or_else(|| caller.data().tasks.values().next().map(|t| t.slice));
+	if let Some(slice) = slice {
+		reset_slice(caller, slice)?;
+		call_asyncify(&mut *caller, "start_unwind", Some(slice))?;
+	}
+	set_result(results, 0, Val::I32(0))?;
 	Ok(())
 }
 
@@ -724,6 +960,10 @@ fn run(store: &mut Store<State>, start: Func, resume: Func, ret_from_fork: Func,
 		let state = get_state(&mut *store)?;
 		if state == 1 {
 			call_asyncify(&mut *store, "stop_unwind", None)?;
+		}
+		if store.data().snapshot.is_some() {
+			println!("host: snapshot captured; stopping after stop_unwind");
+			return Ok(());
 		}
 		if let Some(code) = store.data().exit {
 			println!("host: kernel exit {code} after {} switches", store.data().switches);
